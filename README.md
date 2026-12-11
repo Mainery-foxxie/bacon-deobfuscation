@@ -37,7 +37,7 @@ The captured LuoBu image (`a76ace13e1d74925…`) also has a decoder. It reads al
 .\bgdeobf.exe .\results\luobu-transformation-night\stage5_forge-vm.lua --no-clean -o .\luobu.recovered.lua
 ```
 
-This support is limited to that exact image. The bytecode comparator reports 20 exact matches, two reordered matches, one difference in constant placement, and two unresolved function comparisons. The two string helpers and the generic-for callback also passed the recorded offline behavior comparisons. These checks do not establish complete runtime equivalence. Recovery notes are included in the full release ZIP. URL retrieval for the newer boot/verify/stream chain still uses `tools/fetch_baconguard.py`; the bot can process the recovered VM as a file attachment.
+This support is limited to that exact image. The bytecode comparator reports 20 exact matches, two reordered matches, one difference in constant placement, and two unresolved function comparisons. The two string helpers and the generic-for callback also passed the recorded offline behavior comparisons. These checks do not establish complete runtime equivalence. Recovery notes are included in the full release ZIP. The bot can process the recovered VM as a file attachment.
 
 ## Termux
 
