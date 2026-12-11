@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
 
-test('Termux setup installs both native binaries and stops when a build fails', () => {
+test('Termux setup installs the combined executable and stops when a build fails', () => {
     const bash = process.env.BASH_BIN || (process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : 'bash');
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'termux setup '));
     try {
@@ -29,7 +29,6 @@ test('Termux setup installs both native binaries and stops when a build fails', 
         write(bin, 'luau', 'printf "safe fixture\\t41\\n"');
         for (const tool of ['luau-ast', 'luau-compile']) write(bin, tool, 'exit 0');
         write(path.join(repo, 'target/release'), 'bgdeobf', 'printf "bgdeobf %s\\n" "$*" >> "$TEST_LOG"; if [[ "$1" != --check ]]; then printf "return 41\\n" > "$4"; fi');
-        write(path.join(repo, 'target/release'), 'bgdeobf-bot', 'exit 0');
         const log = path.join(temp, 'calls.log');
         const toBash = value => value.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, drive) => '/' + drive.toLowerCase());
         const command = 'export PATH="$PREFIX/bin:$PATH"; exec bash "$TEST_REPO/tools/setup-termux.sh"';
@@ -38,7 +37,7 @@ test('Termux setup installs both native binaries and stops when a build fails', 
         const success = run({});
         assert.equal(success.status, 0, success.stderr);
         assert(fs.existsSync(path.join(bin, 'bgdeobf')));
-        assert(fs.existsSync(path.join(bin, 'bgdeobf-bot')));
+        assert(!fs.existsSync(path.join(bin, 'bgdeobf-bot')));
         const calls = fs.readFileSync(log, 'utf8');
         assert.match(calls, /pkg install -y .*rust.*luau/);
         assert.match(calls, /cargo build --locked --release -j 1 --bins/);

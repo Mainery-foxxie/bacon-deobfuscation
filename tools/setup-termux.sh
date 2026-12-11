@@ -18,7 +18,7 @@ for tool in luau luau-ast luau-compile; do
 done
 
 cargo build --locked --release -j 1 --bins
-install -m 755 target/release/bgdeobf target/release/bgdeobf-bot "$PREFIX/bin/"
+install -m 755 target/release/bgdeobf "$PREFIX/bin/"
 
 bgdeobf --check
 smoke=$(mktemp -d)
@@ -28,4 +28,4 @@ if [[ "$(luau "$smoke/recovered.lua")" != $'safe fixture\t41' ]]; then
     printf 'The safe fixture output did not match.\n' >&2
     exit 1
 fi
-printf 'Installed bgdeobf and bgdeobf-bot in %s/bin. Tool and safe-fixture checks passed.\n' "$PREFIX"
+printf 'Installed bgdeobf in %s/bin. Use bgdeobf --bot for Discord. Tool and safe-fixture checks passed.\n' "$PREFIX"

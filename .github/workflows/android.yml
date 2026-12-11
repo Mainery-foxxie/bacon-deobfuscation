@@ -32,9 +32,11 @@ jobs:
         run: node --test tools/fetch_paste.test.cjs tools/setup-termux.test.cjs
       - name: Install Android Rust target
         run: rustup target add aarch64-linux-android
-      - name: Check CLI and bot for Android
+      - name: Check the combined executable for Android
         shell: bash
         run: |
           export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
           test -x "$CC_aarch64_linux_android"
+          test -x "$AR_aarch64_linux_android"
           cargo check --locked -j 1 --bins --target aarch64-linux-android

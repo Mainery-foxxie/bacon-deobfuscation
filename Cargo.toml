@@ -14,10 +14,6 @@ path = "src/lib.rs"
 name = "bgdeobf"
 path = "src/bin/bgdeobf.rs"
 
-[[bin]]
-name = "bgdeobf-bot"
-path = "src/bin/bgdeobf-bot.rs"
-
 [[example]]
 name = "recover_baconboss"
 path = "src/examples/recover_baconboss.rs"

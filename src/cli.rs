@@ -20,6 +20,12 @@ use std::time::{Duration, Instant};
     about = "Deobfuscate Bacon Guard / FORGE Luau scripts (MoonVeil: behaviour reconstruction only)."
 )]
 struct Arguments {
+    #[arg(
+        long,
+        exclusive = true,
+        help = "Start the Discord bot using .env in the current directory"
+    )]
+    bot: bool,
     #[arg(value_name = "INPUT")]
     input: Vec<PathBuf>,
     #[arg(long, help = "Check the bundled Luau tools")]
@@ -217,7 +223,11 @@ fn read_input(input: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
 fn partial_index_path(lua: &Path) -> PathBuf {
     let stem = lua.file_stem().unwrap_or_default();
     let mut name = stem.to_os_string();
-    if !stem.to_string_lossy().to_ascii_lowercase().ends_with(".partial") {
+    if !stem
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".partial")
+    {
         name.push(".partial");
     }
     name.push(".json");
@@ -258,7 +268,8 @@ fn finish_partial_write(stage: &Path, index: &Path, existing: bool) -> io::Resul
     if existing {
         for entry in fs::read_dir(stage)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() || !matches!(
+            if !entry.file_type()?.is_file()
+                || !matches!(
                     entry.file_name().to_str(),
                     Some(JOURNAL | "new.lua" | "new.json" | "previous.json" | "no-previous-index")
                 )
@@ -283,7 +294,13 @@ fn finish_partial_write(stage: &Path, index: &Path, existing: bool) -> io::Resul
         }
     }
     // Remove the pending Lua first, so a second interruption cannot repeat the rollback.
-    for file in [new_lua, new_index, old_index, first_index, stage.join(JOURNAL)] {
+    for file in [
+        new_lua,
+        new_index,
+        old_index,
+        first_index,
+        stage.join(JOURNAL),
+    ] {
         match fs::remove_file(file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             result => result?,
@@ -339,15 +356,20 @@ fn output_path(
     let conflicts = |source: &str, index: &Path, reserved: &BTreeSet<String>| {
         let index_key = path_key(index);
         let stage = path_key(&index.with_added_extension("writing"));
-        source == index_key || reserved.contains(&index_key)
+        source == index_key
+            || reserved.contains(&index_key)
             || Path::new(source).starts_with(&stage)
-            || reserved.iter().any(|path| Path::new(path).starts_with(&stage))
+            || reserved
+                .iter()
+                .any(|path| Path::new(path).starts_with(&stage))
     };
     if let Some(explicit) = &arguments.output {
         if directory.is_none() {
             if partial {
                 let source = path_key(explicit);
-                if reserved.contains(&source) || conflicts(&source, &partial_index_path(explicit), &reserved) {
+                if reserved.contains(&source)
+                    || conflicts(&source, &partial_index_path(explicit), &reserved)
+                {
                     return Err(Error::new(
                         "unwritable",
                         "The input, excerpt and coverage index must have distinct paths.",
@@ -389,7 +411,9 @@ fn output_path(
         let source = path_key(&candidate);
         let index = partial.then(|| partial_index_path(&candidate));
         if !reserved.contains(&source)
-            && index.as_ref().is_none_or(|path| !conflicts(&source, path, &reserved))
+            && index
+                .as_ref()
+                .is_none_or(|path| !conflicts(&source, path, &reserved))
         {
             reserved.insert(source);
             reserved.extend(index.as_deref().map(path_key));
@@ -518,12 +542,14 @@ fn process_file(
             })?;
         }
         if let Some(trace) = &output.trace {
-            extra.extend(trace_files(trace, input, &path, output.text.is_none()).map_err(|error| {
-                Error::new(
-                    "unwritable",
-                    format!("Cannot write the result: {}", error.message),
-                )
-            })?);
+            extra.extend(
+                trace_files(trace, input, &path, output.text.is_none()).map_err(|error| {
+                    Error::new(
+                        "unwritable",
+                        format!("Cannot write the result: {}", error.message),
+                    )
+                })?,
+            );
         }
         Ok((path, output, extra))
     })();
@@ -655,6 +681,18 @@ pub fn main() -> i32 {
             return code;
         }
     };
+    if arguments.bot {
+        let result = tokio::runtime::Runtime::new()
+            .map_err(Error::from)
+            .and_then(|runtime| runtime.block_on(crate::bot::run()));
+        return match result {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{}", error.message);
+                1
+            }
+        };
+    }
     if let Some(directory) = &arguments.worker {
         return match runner::worker_main(directory) {
             Ok(()) => 0,
@@ -673,7 +711,7 @@ pub fn main() -> i32 {
         return i32::from(bad);
     }
     if arguments.input.is_empty() {
-        eprintln!("error: give a file name, a folder, or use --check");
+        eprintln!("error: give a file name, a folder, or use --check or --bot");
         return 2;
     }
     if let Some(message) = argument_error(&arguments) {
@@ -999,11 +1037,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("example.txt");
         let coverage = dir.path().join("example.partial.json");
-        let taken = Mutex::new([path_key(&input), path_key(&coverage)].into_iter().collect());
+        let taken = Mutex::new(
+            [path_key(&input), path_key(&coverage)]
+                .into_iter()
+                .collect(),
+        );
         let args = Arguments::try_parse_from(["bgdeobf", "example.txt"]).unwrap();
         let path = output_path(&input, &json!({"partial":{}}), &args, None, &taken).unwrap();
         assert_eq!(path.file_name().unwrap(), "example_2.partial.lua");
-        assert!(taken.lock().unwrap().contains(&path_key(&partial_index_path(&path))));
+        assert!(taken
+            .lock()
+            .unwrap()
+            .contains(&path_key(&partial_index_path(&path))));
     }
 
     #[test]

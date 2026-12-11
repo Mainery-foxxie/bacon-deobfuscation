@@ -347,8 +347,8 @@ fn bot_executable_rejects_missing_token_and_invalid_config_without_connecting() 
         ("WORKERS", "0", "Invalid configuration"),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bgdeobf-bot"));
-        command.current_dir(root.path()).env_clear();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bgdeobf"));
+        command.arg("--bot").current_dir(root.path()).env_clear();
         for name in ["SYSTEMROOT", "WINDIR", "PATH"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);

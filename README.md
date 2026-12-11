@@ -4,7 +4,8 @@ On Windows, extract the ZIP and open PowerShell in the folder containing `bgdeob
 
 Download the tools and recovered sample files from [release v1](https://github.com/Mainery-foxxie/bacon-deobfuscation/releases/tag/v1).
 
-For native Android builds, see [the Termux setup instructions](docs/TERMUX.md).
+The same executable handles files and runs the Discord bot. Keep the bundled
+`lua_bin/` folder beside it. For Android, build it in Termux using the commands below.
 
 ```powershell
 .\bgdeobf.exe --check
@@ -15,7 +16,14 @@ For native Android builds, see [the Termux setup instructions](docs/TERMUX.md).
 
 ## Discord bot
 
-Copy `.env.example` to `.env`, set `DISCORD_TOKEN` in that file, then run `.\bgdeobf-bot.exe`. Keep it beside `bgdeobf.exe`, which the bot uses as its worker. The other bot settings are documented in `.env.example`.
+Copy `.env.example` to `.env`, set `DISCORD_TOKEN` in that file, then run:
+
+```powershell
+.\bgdeobf.exe --bot
+```
+
+Start it from the directory containing `.env`. The same executable starts separate
+worker processes for deobfuscation. Other settings are in `.env.example`.
 
 Send `!uwu` with a `.lua` attachment, or use `!uwu <raw-url>`. If a paste returns only a Bacon Guard message, the bot asks for the original file: there is no payload in that response.
 
@@ -29,7 +37,44 @@ The captured LuoBu image (`a76ace13e1d74925…`) also has a decoder. It reads al
 .\bgdeobf.exe .\results\luobu-transformation-night\stage5_forge-vm.lua --no-clean -o .\luobu.recovered.lua
 ```
 
-This support is limited to that exact image. The bytecode comparator reports 20 exact matches, two reordered matches, one difference in constant placement, and two unresolved function comparisons. The two string helpers and the generic-for callback also passed the recorded offline behavior comparisons. These checks do not establish complete runtime equivalence. See [the recovery notes](results/luobu-transformation-night/NOTES.md). URL retrieval for the newer boot/verify/stream chain still uses `tools/fetch_baconguard.py`; the bot can process the recovered VM as a file attachment.
+This support is limited to that exact image. The bytecode comparator reports 20 exact matches, two reordered matches, one difference in constant placement, and two unresolved function comparisons. The two string helpers and the generic-for callback also passed the recorded offline behavior comparisons. These checks do not establish complete runtime equivalence. Recovery notes are included in the full release ZIP. URL retrieval for the newer boot/verify/stream chain still uses `tools/fetch_baconguard.py`; the bot can process the recovered VM as a file attachment.
+
+## Termux
+
+Use an up-to-date Termux installation and keep the checkout in Termux's home
+directory. Android blocks executable files in shared storage.
+
+```sh
+pkg update
+pkg install git
+git clone https://github.com/Mainery-foxxie/bacon-deobfuscation.git
+cd bacon-deobfuscation
+bash tools/setup-termux.sh
+```
+
+Setup installs Rust, the native compiler and Luau, then builds and installs `bgdeobf`
+in `$PREFIX/bin`. It uses one compiler job to keep memory use down and checks the
+Luau tools and the project's safe fixture. Allow several GB of free storage and
+keep Termux in the foreground until the first build finishes.
+
+```sh
+bgdeobf --check
+bgdeobf input.lua --no-clean -o output.recovered.lua
+cp .env.example .env
+nano .env
+bgdeobf --bot
+```
+
+Enter your Discord token in `.env` before starting bot mode. Keep that file private.
+Android may stop the bot if Termux stays in the background for a long time.
+Termux's `luau` package supplies `luau`, `luau-ast` and `luau-compile`; set
+`BGDEOBF_LUAU_DIR` if you install them elsewhere.
+
+Android compilation and setup-script checks are separate from phone testing.
+No physical Android device was available during development. Let setup finish
+its tool and safe-fixture checks on your phone before using your own files.
+The worker keeps its private temporary directories and resource limits; it fails
+if the device cannot apply those limits or runs out of memory.
 
 ## Build and test
 
@@ -45,8 +90,18 @@ Process a captured payload without running its application:
 
 Authenticated paste capture is a separate Node command:
 `node tools/fetch_paste.cjs <paste-id> <output-directory>`. The CLI and bot can then
-process `stage3.payload.lua`. See [the batch report](docs/reports/sample-batch.md)
-for per-sample compilation, comparison differences, and native-body limits.
+process `stage3.payload.lua`.
+
+All twelve available batch samples compile. Five have no strict function-graph
+comparison differences; six retain differing functions, and `adwd` has 114 native
+bodies that the VM-record comparator cannot check. All 24 packed functions match
+their recompiled bytecode. These checks don't establish full runtime equivalence,
+and the downloaded applications haven't been run in Roblox.
+
+[Download the twelve recovered samples](https://gofile.io/d/t4ugJXqr). The ZIP has
+per-file hashes and a report with unresolved prototype IDs. `awdawdwad` and
+`awdwad` returned HTTP 404 and are excluded. Its SHA-256 is
+`668a973a6fd986b8785e9ffa8d870a0a6b3b27a3c41e41ad6d09ae049dcb41f8`.
 
 `src/` contains the Rust code and embedded Lua templates. `test/` contains the integration tests and fixtures. From the folder containing `Cargo.toml`, with the Windows MSVC Rust toolchain:
 
@@ -57,7 +112,7 @@ cargo test --locked -j 1 --all-targets -- --test-threads=1
 
 ## BaconBoss verification
 
-`recover_baconboss.exe` includes `compare-saved` for checking saved compiler output offline. In the recorded sample, 216 of 222 functions matched exactly and two matched after reordering. Four (`177`, `216`, `220`, `221`) remain unverified as whole functions. One region inside `216` matched for 65,536 modeled outcomes; that does not establish a match for the whole function. Protection checks were retained and the application was not run. See [the verification report](test/verification/artifact-verification.json) for the evidence and recorded Rust test results.
+The `recover_baconboss` Cargo example includes `compare-saved` for checking saved compiler output offline. In the recorded sample, 216 of 222 functions matched exactly and two matched after reordering. Four (`177`, `216`, `220`, `221`) remain unverified as whole functions. One region inside `216` matched for 65,536 modeled outcomes; that does not establish a match for the whole function. Protection checks were retained and the application was not run. See [the verification report](test/verification/artifact-verification.json) for the evidence and recorded Rust test results.
 
 ## Download verification
 

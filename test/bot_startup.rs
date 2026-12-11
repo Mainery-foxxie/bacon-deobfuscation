@@ -8,8 +8,9 @@ async fn real_bot_exits_one_for_missing_token_and_invalid_config_before_connecti
     ] {
         let directory = tempfile::tempdir().unwrap();
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_bgdeobf-bot"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_bgdeobf"));
         command
+            .arg("--bot")
             .current_dir(directory.path())
             .env_clear()
             .kill_on_drop(true);
@@ -30,6 +31,27 @@ async fn real_bot_exits_one_for_missing_token_and_invalid_config_before_connecti
         if invalid_config {
             assert!(!stderr.contains("DISCORD_TOKEN is not set"));
         }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn bot_mode_rejects_file_and_worker_options_before_starting() {
+    for args in [
+        vec!["--bot", "fixture.lua"],
+        vec!["--bot", "--check"],
+        vec!["--bot", "--worker", "fixture"],
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_bgdeobf"))
+            .args(args)
+            .current_dir(directory.path())
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used"));
+        assert!(output.stdout.is_empty());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 }
