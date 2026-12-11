@@ -1,0 +1,3 @@
+*.sh text eol=lf
+# The delivery-profile test hashes this literal crypto block byte for byte.
+test/fixtures/paste_delivery.lua -text

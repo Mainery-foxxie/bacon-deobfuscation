@@ -1455,6 +1455,8 @@ fn generic(name: &str) -> bool {
     let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
     [
         "value",
+        "argument",
+        "functionValue",
         "require",
         "items",
         "clone",
@@ -1587,6 +1589,19 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
     let mut type_prefixes = HashSet::new();
     let mut labels: HashMap<(String, String), BTreeSet<Option<String>>> = HashMap::new();
     let mut roles: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut fields: HashMap<String, Option<String>> = HashMap::new();
+    let mut record_field = |value: &Value, field: Option<&str>| {
+        if let Some(key) = local_key(value) {
+            fields
+                .entry(key)
+                .and_modify(|prior| {
+                    if prior.as_deref() != field {
+                        *prior = None;
+                    }
+                })
+                .or_insert_with(|| field.map(str::to_owned));
+        }
+    };
     for (n, _) in &b.nodes {
         if kind(n) == "AstTypeReference" && !n["prefixLocal"].is_null() {
             type_prefixes.insert(lkey(&n["prefixLocal"]));
@@ -1601,6 +1616,15 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
             "AstExprFunction" if verifier(n, b) => {
                 protected.extend(walk(n).iter().map(|(x, _)| id(x)))
             }
+            "AstExprTable" => {
+                for item in arr(n, "items").iter().filter(|item| !item["key"].is_null()) {
+                    let key = unparen(&item["key"]);
+                    record_field(
+                        &item["value"],
+                        (kind(key) == "AstExprConstantString").then(|| text(key, "value")),
+                    );
+                }
+            }
             _ => {}
         }
         for (index, target) in targets(n).iter().enumerate() {
@@ -1608,9 +1632,6 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
             if !matches!(kind(target), "AstExprIndexName" | "AstExprIndexExpr") {
                 continue;
             }
-            let Some(key) = local_key(&target["expr"]) else {
-                continue;
-            };
             let member = if kind(target) == "AstExprIndexName" {
                 Some(text(target, "index"))
             } else {
@@ -1621,6 +1642,12 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
                 arr(n, "values").get(index).map(unparen)
             } else {
                 None
+            };
+            if let Some(value) = value {
+                record_field(value, member);
+            }
+            let Some(key) = local_key(&target["expr"]) else {
+                continue;
             };
             let value = value
                 .filter(|v| kind(v) == "AstExprConstantString")
@@ -1679,23 +1706,35 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
     }
     let mut edits = vec![];
     let mut renamed = 0;
-    for (n, _) in &b.nodes {
-        if protected.contains(&id(n))
-            || kind(n) != "AstStatLocal"
-            || arr(n, "vars").len() != 1
-            || arr(n, "values").len() != 1
-        {
+    let mut seen = HashSet::new();
+    // Luau exposes function declaration names through debug.info, including through aliases.
+    let reflective = ["debug", "getfenv", "_G"]
+        .iter()
+        .any(|key| reserved.contains(*key));
+    for (variable, parent) in &b.nodes {
+        if kind(variable) != "AstLocal" || !generic(text(variable, "name")) {
             continue;
         }
-        let variable = &n["vars"][0];
-        let value = unparen(&n["values"][0]);
+        let Some(n) = parent else { continue };
+        let value = match kind(n) {
+            "AstStatLocal" if arr(n, "vars").len() == 1 && arr(n, "values").len() == 1 => {
+                unparen(&n["values"][0])
+            }
+            "AstStatLocalFunction" => &n["func"],
+            "AstExprFunction" => &Value::Null,
+            _ => continue,
+        };
         let key = lkey(variable);
-        if b.writes.contains(&key)
+        if !seen.insert(key.clone()) // Typed references can repeat the same declaration metadata.
+            || protected.contains(&id(n))
+            || protected.contains(&id(value))
+            || (reflective && kind(value) == "AstExprFunction")
+            || matches!(fields.get(&key), Some(None))
+            || b.writes.contains(&key)
             || type_prefixes.contains(&key)
             || b.refs
                 .get(&key)
                 .is_some_and(|rs| rs.iter().any(|r| protected.contains(&id(r))))
-            || !generic(text(variable, "name"))
         {
             continue;
         }
@@ -1733,12 +1772,14 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
                 .and_then(|s| s.first())
                 .cloned();
         }
-        let Some(name) = name.or_else(|| initializer_hint(value, b)) else {
+        let useful = |s: &String| ident(s) && s.len() <= 48 && !generic(s);
+        let Some(name) = name
+            .or_else(|| initializer_hint(value, b))
+            .filter(useful)
+            .or_else(|| fields.get(&key)?.as_deref().and_then(label).filter(useful))
+        else {
             continue;
         };
-        if !ident(&name) || name.len() > 48 || generic(&name) {
-            continue;
-        }
         let (mut candidate, mut number) = (name.clone(), 2);
         while reserved.contains(&candidate) {
             candidate = format!("{name}{number}");

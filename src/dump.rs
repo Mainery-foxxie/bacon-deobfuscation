@@ -208,6 +208,47 @@ pub fn parse_dump(text: &str) -> Result<Value> {
                 };
                 insert(&mut proto(&mut d, &idx)?["consts"], cid, cv)?;
             }
+            "V" => {
+                let (key, value) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| bad("invalid scalar binding"))?;
+                let key =
+                    String::from_utf8(hex(key)?).map_err(|_| bad("invalid scalar binding key"))?;
+                if key.len() > 100 {
+                    return Err(bad("scalar binding key too long"));
+                }
+                let number = value
+                    .parse::<f64>()
+                    .map_err(|_| bad("invalid scalar binding number"))?;
+                if !number.is_finite() {
+                    return Err(bad("nonfinite scalar binding"));
+                }
+                if d["scalars"].is_null() {
+                    d["scalars"] = json!({});
+                }
+                insert(&mut d["scalars"], key, json!(number))?;
+            }
+            "U" => {
+                let mut parts = rest.splitn(3, ' ');
+                let idx = nonnegative(parts.next().unwrap_or(""))?.to_string();
+                let rid = nonnegative(parts.next().unwrap_or(""))?.to_string();
+                let descriptor = list(
+                    parts
+                        .next()
+                        .ok_or_else(|| bad("missing unlinked descriptor"))?,
+                )?;
+                if descriptor.len() != 4
+                    || descriptor[0] < -1
+                    || descriptor[1..].iter().any(|n| *n < 0)
+                {
+                    return Err(bad("invalid unlinked descriptor"));
+                }
+                let p = proto(&mut d, &idx)?;
+                if p["unlinked"].is_null() {
+                    p["unlinked"] = json!({});
+                }
+                insert(&mut p["unlinked"], rid, json!(descriptor))?;
+            }
             "R" => {
                 let mut p = rest.splitn(3, ' ');
                 let idx = nonnegative(p.next().unwrap_or(""))?.to_string();
@@ -281,7 +322,13 @@ pub fn parse_dump(text: &str) -> Result<Value> {
         if !kids.contains(key) {
             return Err(bad("prototype child list missing"));
         }
-        if p["nrec"].as_u64() != Some(p["recs"].as_object().unwrap().len() as u64) {
+        let unlinked = p["unlinked"].as_object();
+        if unlinked.is_some_and(|entries| entries.keys().any(|id| p["recs"].get(id).is_some())) {
+            return Err(bad("unlinked record also has decoded instructions"));
+        }
+        if p["nrec"].as_u64()
+            != Some((p["recs"].as_object().unwrap().len() + unlinked.map_or(0, |v| v.len())) as u64)
+        {
             return Err(bad("instruction count mismatch"));
         }
         for child in p["kids"].as_array().unwrap() {

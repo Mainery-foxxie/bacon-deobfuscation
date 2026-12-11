@@ -68,6 +68,7 @@ pub enum Expr {
     Bool(bool),
     Nil,
     Imp(Vec<String>),
+    Global(String),
     Var(WebId),
     Upv(usize),
     Idx(E, Key),
@@ -214,6 +215,7 @@ pub struct Proto {
     pub kids: Vec<i64>,
     pub consts: BTreeMap<i64, Value>,
     pub decoded: Vec<(i64, Record)>,
+    pub native: bool,
 }
 impl Proto {
     pub fn parse(v: &Value) -> Result<Self> {
@@ -295,6 +297,7 @@ impl Proto {
                 .collect::<Result<_>>()?,
             consts,
             decoded,
+            native: v["native"] == true,
         })
     }
     pub fn constant(&self, k: i64) -> Result<E> {

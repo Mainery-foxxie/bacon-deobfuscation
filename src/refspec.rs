@@ -24,6 +24,8 @@ pub fn specs() -> Vec<String> {
         "LOADN",
         "LOADK",
         "GETIMPORT",
+        "GETGLOBAL",
+        "SETGLOBAL",
         "GETUPVAL",
         "SETUPVAL",
         "GETTABLEKS",
@@ -683,6 +685,8 @@ impl State {
             "LOADN" => self.setreg(a, V::Num(rf))?,
             "LOADK" => self.setreg(a, self.kget(rf))?,
             "GETIMPORT" => self.setreg(a, opaque("imp", &[aux as i64]))?,
+            "GETGLOBAL" => self.setreg(a, vm.index(opaque("ENV", &[]), self.kget(aux))?)?,
+            "SETGLOBAL" => vm.setindex(opaque("ENV", &[]), self.kget(aux), self.reg(a)?)?,
             "GETUPVAL" | "SETUPVAL" => {
                 let bx = self.up.get(&V::Num(b))?;
                 let cont = bx.get(&n(1))?;

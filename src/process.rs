@@ -717,9 +717,9 @@ mod platform {
         let parent_pid = std::process::id();
         unsafe {
             command.pre_exec(move || {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
+                #[cfg(target_os = "linux")]
                 type Resource = libc::__rlimit_resource_t;
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                #[cfg(not(target_os = "linux"))]
                 type Resource = libc::c_int;
                 fn set(resource: Resource, soft: u64, hard: u64) -> std::io::Result<()> {
                     let r = libc::rlimit {

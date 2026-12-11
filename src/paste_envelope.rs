@@ -1,9 +1,43 @@
-use crate::error::Result;
+use crate::error::{Error, Result};
 use regex::Regex;
+use std::sync::OnceLock;
 use url::Url;
 
 pub const MAX_LOADER: usize = 8192;
 pub const MAX_LINK: usize = 2048;
+
+pub(crate) fn check_notice(data: &[u8]) -> Result<()> {
+    if data.len() > MAX_LOADER {
+        return Ok(());
+    }
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Ok(());
+    };
+    let Some((header, body)) = text
+        .trim_start_matches('\u{feff}')
+        .trim_ascii_start()
+        .strip_prefix("--[[")
+        .and_then(|s| s.split_once("]]"))
+    else {
+        return Ok(());
+    };
+    if !header.contains("Bacon Guard |") {
+        return Ok(());
+    }
+    // Match the entire call and one plain literal; a prefix can hide executable statements.
+    static CALL: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let call = CALL.get_or_init(|| {
+        regex::bytes::Regex::new(
+            r#"(?x-u)\A\s* (?: warn | print | \(\s*warn\s+or\s+print\s*\) )
+        \s*\(\s* (?: "[^"\\\r\n\x00]*" | '[^'\\\r\n\x00]*' ) \s*\)\s*;?\s*\z"#,
+        )
+        .unwrap()
+    });
+    if call.is_match(body.as_bytes()) {
+        return Err(Error::new("message_only", "the file only prints a message"));
+    }
+    Ok(())
+}
 
 fn origin(u: &Url) -> Option<(String, String, u16)> {
     if !matches!(u.scheme(), "http" | "https") {
@@ -48,7 +82,12 @@ pub fn stream_url(data: &[u8], page_url: &str) -> Result<Option<String>> {
             .unwrap()
             .as_str()
             .to_owned()
-    } else if text.contains("g:HttpGet(table.concat(t))") {
+    } else if text.contains("g:HttpGet(table.concat(t))")
+        || Regex::new(r"\blocal\s+([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*\s*=\s*table\.concat\(t\)")
+            .unwrap()
+            .captures(text)
+            .is_some_and(|c| text.contains(&format!("g:HttpGet({})", &c[1])))
+    {
         let re=Regex::new(r#"\blocal\s+g,p,k,i,t,c,h=game,pcall,([0-9]{1,3}),0,\{\},string\.char,"((?:[0-9a-fA-F]{2})+)""#).unwrap();
         let step_re=Regex::new(r#"h:gsub\("\.\.",function\(x\)t\[i\+1\]=c\(\(tonumber\(x,16\)-\(k\+i\*([0-9]{1,3})\)\)%256\)i=i\+1 end\)"#).unwrap();
         let found: Vec<_> = re.captures_iter(text).collect();
@@ -98,7 +137,7 @@ pub fn stream_url(data: &[u8], page_url: &str) -> Result<Option<String>> {
         || u.password().is_some()
         || authority.contains('@')
         || origin(&u) != Some(base)
-        || !Regex::new(r"^/api/stream/[A-Za-z0-9_-]{1,100}$")
+        || !Regex::new(r"^/(?:api/stream|api/boot)/[A-Za-z0-9_-]{1,100}$")
             .unwrap()
             .is_match(raw_path)
     {

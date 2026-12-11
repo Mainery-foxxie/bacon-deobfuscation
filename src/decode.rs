@@ -14,10 +14,12 @@ fn int(v: &Value) -> Result<i64> {
 }
 fn operand_fields(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "LOADK" | "LOADN" | "LOADB" | "LOADNIL" | "GETIMPORT" | "GETUPVAL" | "SETUPVAL"
-        | "NEWTABLE" | "DUPTABLE" | "NEWCLOSURE" | "DUPCLOSURE" | "CALL" | "RETURN"
-        | "JUMPIFNOT" | "JUMPIF" | "JUMPXEQK" | "JUMPXEQKB" | "JUMPXEQKNIL" | "FORNPREP"
-        | "FORNLOOP" | "FORGPREP" | "FORGLOOP" | "CLOSEUPVALS" | "GETVARARGS" => &["A"],
+        "LOADK" | "LOADN" | "LOADB" | "LOADNIL" | "GETIMPORT" | "GETGLOBAL" | "SETGLOBAL"
+        | "GETUPVAL" | "SETUPVAL" | "NEWTABLE" | "DUPTABLE" | "NEWCLOSURE" | "DUPCLOSURE"
+        | "CALL" | "RETURN" | "JUMPIFNOT" | "JUMPIF" | "JUMPXEQK" | "JUMPXEQKB" | "JUMPXEQKNIL"
+        | "FORNPREP" | "FORNLOOP" | "FORGPREP" | "FORGLOOP" | "CLOSEUPVALS" | "GETVARARGS" => {
+            &["A"]
+        }
         "MOVE" | "GETTABLEKS" | "SETTABLEKS" | "SELF" | "LENGTH" | "NOT" | "MINUS"
         | "GETTABLEN" | "SETTABLEN" | "ORK" | "ANDK" | "SETLIST" | "ADDK" | "SUBK" | "MULK"
         | "DIVK" | "MODK" | "POWK" | "IDIVK" => &["A", "B"],
@@ -128,6 +130,46 @@ impl<'a> Decoder<'a> {
                     "{where_}: operation {op} with selector {hf} is not understood"
                 ))
             })?;
+        }
+        if m.is_object() {
+            let mut decoded = f.clone();
+            let field = |name: &str| -> Result<&'static str> {
+                match name {
+                    "A" => Ok("A"),
+                    "B" => Ok("B"),
+                    "C" => Ok("C"),
+                    "RF" => Ok("rf"),
+                    "HF" => Ok("Hf"),
+                    "AUX" => Ok("aux"),
+                    _ => Err(err("invalid operand mapping field")),
+                }
+            };
+            for (target, transform) in m["operands"]
+                .as_object()
+                .ok_or_else(|| err("missing operand map"))?
+            {
+                let source = field(
+                    transform[0]
+                        .as_str()
+                        .ok_or_else(|| err("invalid operand source"))?,
+                )?;
+                let mask = transform[1]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err("invalid operand mask"))?;
+                let original = int(&f[source])?;
+                decoded[field(target)?] = json!(if mask == 0 {
+                    original
+                } else {
+                    i64::from(original as u32 ^ mask)
+                });
+            }
+            return instruction(
+                m["name"]
+                    .as_str()
+                    .ok_or_else(|| err("missing transformed opcode name"))?,
+                &decoded,
+            );
         }
         let name = m
             .as_str()
@@ -542,5 +584,7 @@ pub fn decode_program(dump: &Value, mapping: &Value, loader: &Value) -> Result<V
         p["decoded"] = Value::Object(decoded);
         protos.insert(pid.clone(), p);
     }
-    Ok(json!({"main":dump["main"],"protos":protos}))
+    let mut program = json!({"main":dump["main"],"protos":protos});
+    crate::packed::attach(&mut program, loader, &dump["scalars"])?;
+    Ok(program)
 }

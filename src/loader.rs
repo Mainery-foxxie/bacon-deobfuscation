@@ -5,6 +5,8 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+mod cached;
+mod normalize;
 static NIL: Value = Value::Null;
 fn err(message: impl Into<String>) -> Error {
     Error::new("unsupported", message)
@@ -746,17 +748,19 @@ impl<'a> Analyzer<'a> {
             None
         }
     }
-    fn analyze_numeric(&mut self) -> Result<()> {
+    fn numeric_frame(&self) -> Result<(&'a Value, &'a Value, &'a Value, &'a Value)> {
         let mut candidates = vec![];
-        for (f, _) in walk(self.root) {
-            if ty(f) != "AstExprFunction" || f["vararg"] != true {
+        for (dispatch, _) in walk(self.root) {
+            if !matches!(ty(dispatch), "AstStatRepeat" | "AstStatWhile")
+                || !Self::numeric_record_loop(dispatch)
+            {
                 continue;
             }
-            let (start, end) = self.src.span(f)?;
-            if end - start < 15000 {
+            let Some(frame) = self.enclosing(dispatch) else { continue };
+            if frame["vararg"] != true {
                 continue;
             }
-            let mk = match self.enclosing(f) {
+            let mk = match self.enclosing(frame) {
                 Some(m) => m,
                 None => continue,
             };
@@ -767,10 +771,9 @@ impl<'a> Analyzer<'a> {
             if array(&mk["args"]).len() != 2 || array(&module["args"]).len() < 2 {
                 continue;
             }
-            if walk(f).into_iter().any(|(n, _)| {
-                matches!(ty(n), "AstStatRepeat" | "AstStatWhile") && Self::numeric_record_loop(n)
-            }) {
-                candidates.push((f, mk, module));
+            // A frame can contain duplicate dispatch loops; keep its first one in source order.
+            if !candidates.iter().any(|(owner, _, _, _)| same(*owner, frame)) {
+                candidates.push((frame, mk, module, dispatch));
             }
         }
         if candidates.len() != 1 {
@@ -778,19 +781,59 @@ impl<'a> Analyzer<'a> {
                 "not a Bacon Guard loader: no unique numeric VM frame found",
             ));
         }
-        let (frame, mk, module) = candidates[0];
+        Ok(candidates[0])
+    }
+    fn factory_reader(&self, mk: &'a Value, frame: &'a Value, dispatch: &Value) -> Option<&'a Value> {
+        let proto = first(&mk["args"]);
+        let fetch = body(dispatch).windows(2).find(|w| array(&w[0]["vars"]).len() == 2 && array(&w[1]["vars"]).len() == 10)?;
+        let fetch = loc_of(&unparen(first(&fetch[0]["values"]))["func"])?;
+        let (fetch_decl, _) = self.decl.get(lkey(fetch))?;
+        let candidates = body(mk).windows(2).filter_map(|w| {
+            let (decl, init) = (&w[0], &w[1]);
+            let local = first(&decl["vars"]);
+            let cache_of = |v: &Value| {
+                let v = unparen(v);
+                (ty(v) == "AstExprIndexExpr" && loc_of(&v["index"]).map(lkey) == Some(lkey(proto)))
+                    .then(|| loc_of(&v["expr"]).map(lkey).map(str::to_owned)).flatten()
+            };
+            let cache = cache_of(first(&decl["values"]))?;
+            if ty(decl) != "AstStatLocal" || array(&decl["vars"]).len() != 1 || array(&decl["values"]).len() != 1
+                || ty(init) != "AstStatIf" || nil_eq(&init["condition"]).map(lkey) != Some(lkey(local)) {
+                return None;
+            }
+            let writes_back = array(&init["thenbody"]["body"]).iter().any(|s| ty(s) == "AstStatAssign"
+                && array(&s["vars"]).len() == 1 && array(&s["values"]).len() == 1
+                && cache_of(first(&s["vars"])).as_ref() == Some(&cache)
+                && loc_of(first(&s["values"])).map(lkey) == Some(lkey(local)));
+            let mut definitions = walk(mk).into_iter().filter(|(s, _)| ty(s) == "AstStatAssign"
+                && loc_of(first(&s["vars"])).map(lkey) == Some(lkey(local)));
+            let (definition, _) = definitions.next()?;
+            if !writes_back || definitions.next().is_some() || !array(&init["thenbody"]["body"]).iter().any(|s| same(s, definition))
+                || ty(unparen(first(&definition["values"]))) != "AstExprFunction" { return None; }
+            let fetch_uses_reader = walk(frame).into_iter().any(|(s, _)| {
+                let defines_fetch = same(s, fetch_decl) || ty(s) == "AstStatAssign" && loc_of(first(&s["vars"])).map(lkey) == Some(lkey(fetch));
+                let f = unparen(first(&s["values"]));
+                defines_fetch && ty(f) == "AstExprFunction" && walk(f).into_iter().any(|(c, _)| ty(c) == "AstExprCall" && loc_of(&c["func"]).map(lkey) == Some(lkey(local)))
+            });
+            fetch_uses_reader.then_some(local)
+        }).collect::<Vec<_>>();
+        match candidates.as_slice() { [reader] => Some(*reader), _ => None }
+    }
+    fn analyze_numeric(&mut self) -> Result<()> {
+        let (frame, mk, module, loop_node) = self.numeric_frame()?;
         let m = first(&mk["args"]);
-        let record = Self::lazy_member(frame, m, true)
-            .ok_or_else(|| err("numeric frame readers are incomplete"))?;
+        self.setup(frame, mk, module)?;
+        self.loop_node = loop_node;
+        self.out["layout"] = json!("numeric");
+        let Some(record) = Self::lazy_member(frame, m, true) else {
+            let reader = self.factory_reader(mk, frame, loop_node).ok_or_else(|| err("numeric frame readers are incomplete"))?;
+            self.set(reader, "READER")?;
+            self.out["static_only"] = json!(true);
+            self.numeric_format(m)?;
+            return self.numeric_reader_roles(m, mk);
+        };
         let constant = Self::lazy_member(mk, m, false)
             .ok_or_else(|| err("numeric frame readers are incomplete"))?;
-        let loop_node = walk(frame)
-            .into_iter()
-            .map(|(n, _)| n)
-            .find(|n| {
-                matches!(ty(n), "AstStatRepeat" | "AstStatWhile") && Self::numeric_record_loop(n)
-            })
-            .ok_or_else(|| err("numeric record loop missing"))?;
         let fields: Vec<_> = walk(loop_node)
             .into_iter()
             .filter_map(|(n, _)| {
@@ -811,9 +854,6 @@ impl<'a> Analyzer<'a> {
                 "numeric child and pattern keys do not share a validated prototype id",
             ));
         }
-        self.setup(frame, mk, module)?;
-        self.loop_node = loop_node;
-        self.out["layout"] = json!("numeric");
         let init = body(mk).first().unwrap_or(&NIL);
         let call = unparen(&init["expr"]);
         if ty(init) == "AstStatExpr"
@@ -838,25 +878,18 @@ impl<'a> Analyzer<'a> {
         self.set(constant.0, "KGET")?;
         self.numeric_frame_roles(m)?;
         self.numeric_format(m)?;
-        self.numeric_reader_roles(m)?;
+        self.numeric_reader_roles(m, frame)?;
         self.numeric_other_roles(m)?;
         self.numeric_dump_fields(m)?;
         Ok(())
     }
     fn numeric_frame_roles(&mut self, m: &Value) -> Result<()> {
-        let first_fetch = walk(self.frame)
-            .into_iter()
-            .filter(|(n, _)| {
-                matches!(ty(n), "AstStatWhile" | "AstStatRepeat") && Self::numeric_record_loop(n)
-            })
-            .find_map(|(n, _)| {
-                body(n).iter().find(|s| {
+        let first_fetch = body(self.loop_node).iter().find(|s| {
                     ty(s) == "AstStatLocal"
                         && array(&s["vars"]).len() == 2
                         && array(&s["values"]).len() == 1
                         && ty(unparen(first(&s["values"]))) == "AstExprCall"
-                })
-            });
+        });
         let fetch = first_fetch.ok_or_else(|| err("numeric fetch call roles not found"))?;
         let call = unparen(first(&fetch["values"]));
         self.set_opt(loc_of(&call["func"]), "FETCH")?;
@@ -970,9 +1003,9 @@ impl<'a> Analyzer<'a> {
         self.assigned_function(self.local(role), scope)
             .ok_or_else(|| err(format!("reader function for {role} not found")))
     }
-    fn numeric_reader_roles(&mut self, m: &Value) -> Result<()> {
+    fn numeric_reader_roles(&mut self, m: &Value, scope: &'a Value) -> Result<()> {
         let mut arities: BTreeMap<usize, Vec<(&Value, &Value)>> = BTreeMap::new();
-        for (n, _) in walk(self.frame) {
+        for (n, _) in walk(scope) {
             if ty(n) != "AstStatAssign"
                 || array(&n["vars"]).len() != 1
                 || array(&n["values"]).len() != 1
@@ -988,7 +1021,7 @@ impl<'a> Analyzer<'a> {
                 .funcs
                 .get(lkey(local))
                 .copied()
-                .or_else(|| self.assigned_function(local, self.frame));
+                .or_else(|| self.assigned_function(local, scope));
             let f = match f {
                 Some(f) => f,
                 None => continue,
@@ -1647,7 +1680,8 @@ impl<'a> Analyzer<'a> {
         ] {
             // SIMPLEF deliberately uses the last assignment; the other readers use the first.
             let f = {
-                let mut functions = walk(self.frame).into_iter().filter_map(|(n, _)| {
+                let scope = if self.out["static_only"] == true { self.mk } else { self.frame };
+                let mut functions = walk(scope).into_iter().filter_map(|(n, _)| {
                     let v = unparen(first(&n["values"]));
                     (ty(n) == "AstStatAssign"
                         && array(&n["vars"]).len() == 1
@@ -1721,11 +1755,7 @@ impl<'a> Analyzer<'a> {
         }
         Ok(val)
     }
-    fn extend(&mut self) -> Result<()> {
-        self.out["simple_table_items"] = json!(array(&self.out["simple_tables"])
-            .iter()
-            .map(|p| json!([p[0], table_items(&p[1])]))
-            .collect::<Vec<_>>());
+    fn dedicated_handlers(&mut self) -> Result<()> {
         self.out["ded_decl"] = json!({});
         for ti in 1..=6 {
             let tab = self.decl_table(self.local(&format!("D{ti}")))?;
@@ -1745,6 +1775,14 @@ impl<'a> Analyzer<'a> {
             }
             self.out["ded_decl"][ti.to_string()] = json!(items);
         }
+        Ok(())
+    }
+    fn extend(&mut self) -> Result<()> {
+        self.out["simple_table_items"] = json!(array(&self.out["simple_tables"])
+            .iter()
+            .map(|p| json!([p[0], table_items(&p[1])]))
+            .collect::<Vec<_>>());
+        self.dedicated_handlers()?;
         let hot = self.branches["HOT"];
         let inner = array(&hot["body"])
             .iter()
@@ -1816,6 +1854,9 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
     fn run(mut self) -> Result<Value> {
+        if let Some(frame) = cached::find(self.root) {
+            return cached::analyze(self, frame);
+        }
         if walk(self.root)
             .into_iter()
             .any(|(n, _)| is_in(n, "maxStack"))
@@ -1827,6 +1868,11 @@ impl<'a> Analyzer<'a> {
         self.out["loop"] = self.loop_node.clone();
         self.out["ctrl_fn"] = self.ctrl.clone();
         self.analyze_loop()?;
+        if self.out["static_only"] == true {
+            self.analyze_fields()?;
+            self.dedicated_handlers()?;
+            return Ok(self.out);
+        }
         self.analyze_module()?;
         self.analyze_fields()?;
         self.extend()?;
@@ -1845,7 +1891,14 @@ pub fn table_items(tab: &Value) -> Vec<Value> {
 }
 pub fn analyze(data: &[u8]) -> Result<Value> {
     let data = astutil::normalize_source(data);
-    let text = astutil::latin1(&data);
     let root = astutil::parse_ast(&data)?;
-    Analyzer::new(&root, &text)?.run()
+    analyze_parsed(&data, &root)
+}
+
+pub(crate) fn analyze_parsed(normalized: &[u8], root: &Value) -> Result<Value> {
+    if cached::find(root).is_some() {
+        let root = normalize::cached(root);
+        return Analyzer::new(&root, &astutil::latin1(normalized))?.run();
+    }
+    Analyzer::new(root, &astutil::latin1(normalized))?.run()
 }

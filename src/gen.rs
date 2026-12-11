@@ -701,6 +701,24 @@ impl<'a> Evaluator<'a> {
                     }
                     self.set(id, a.a, self.ex(p), lv, false)?;
                 }
+                "GETGLOBAL" => {
+                    let seq = self.g.nseq();
+                    self.set(
+                        id,
+                        a.a,
+                        e(Expr::Global(self.f.p.kbytes(a.aux)?)),
+                        vec![seq],
+                        false,
+                    )?;
+                }
+                "SETGLOBAL" => {
+                    let p = self.rd(id, a.a)?;
+                    self.settle(&[p], true, false)?;
+                    self.stmts.push(Stmt::Assign(
+                        e(Expr::Global(self.f.p.kbytes(a.aux)?)),
+                        self.ex(p),
+                    ));
+                }
                 "GETTABLEKS" => {
                     let p = self.rd(id, a.b)?;
                     let x = idx(self.ex(p), Key::Str(self.f.p.kbytes(a.aux)?));
@@ -1056,10 +1074,11 @@ impl<'a> Evaluator<'a> {
                         if matches!(t, 0 | 1) {
                             let mut w = self.f.use_web[&(id, r)];
                             if t == 0
-                                && self.g.ctx.webs[w]
-                                    .defs
-                                    .iter()
-                                    .any(|d| d.node.is_some_and(|n| n > id))
+                                && (self.g.ctx.protos.get(&a.child).is_some_and(|p| p.native)
+                                    || self.g.ctx.webs[w]
+                                        .defs
+                                        .iter()
+                                        .any(|d| d.node.is_some_and(|n| n > id)))
                             {
                                 let p = self.rd(id, r)?;
                                 self.settle(&[p], true, false)?;

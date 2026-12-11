@@ -74,3 +74,17 @@ pub struct Output {
     #[serde(default)]
     pub raw: Option<String>,
 }
+
+pub(crate) fn output_suffix(info: &Value) -> &'static str {
+    if info["sandbox_only"] == true {
+        "_trace.txt"
+    } else if info["trace_only"] == true {
+        "_reconstructed.lua"
+    } else if info["partial"].is_object() {
+        ".partial.lua"
+    } else if info["annotated"] == true {
+        "_annotated.lua"
+    } else {
+        ".deobf.lua"
+    }
+}

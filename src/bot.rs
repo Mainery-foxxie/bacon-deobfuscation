@@ -3,7 +3,7 @@ use crate::{
     card::{Card, CardData},
     error::{Error, Result},
     fetch, messages,
-    model::{Options, Output},
+    model::{output_suffix, Options, Output},
     namesfile::parse_names,
     service::Service,
 };
@@ -20,7 +20,7 @@ use std::{
 
 pub const NAMES_MAX_BYTES: usize = 256 * 1024;
 pub const DM_UPLOAD_LIMIT: usize = 10 * 1024 * 1024;
-pub const NOTE:&str="Generated locals use clean neutral names (v1, v2, p1); original local names are unavailable. Only analyze scripts you own or are allowed to analyze.";
+pub const NOTE: &str = "Automatic names are inferred or generated; original local names are unavailable. Only analyze scripts you own or are allowed to analyze.";
 pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
 
 // Deliberately no Debug: configuration contains the Discord credential.
@@ -512,11 +512,15 @@ impl Handler {
                 .network
                 .download(&file.url, self.cfg.max_bytes(), &[], self.cfg.url_timeout)
                 .await
-                .map_err(|_| {
-                    Error::new(
-                        "attachment",
-                        "Failed to download the attachment from Discord. Try sending it again.",
-                    )
+                .map_err(|e| {
+                    if e.code == "message_only" {
+                        e
+                    } else {
+                        Error::new(
+                            "attachment",
+                            "Failed to download the attachment from Discord. Try sending it again.",
+                        )
+                    }
                 })?;
             (bytes, safe_stem(&file.filename))
         } else {
@@ -721,7 +725,7 @@ impl Handler {
 fn stage_label(stage: &str) -> &str {
     match stage {
         "analyse" => "reading the loader",
-        "unpack" => "opening the VM in the sandbox",
+        "unpack" => "opening the VM",
         "classify" => "recognizing this build's handlers",
         "decompile" => "rebuilding the code",
         "verify" => "verifying the result",
@@ -755,29 +759,28 @@ pub fn package(stem: &str, result: &Output, seconds: f64, upload_limit: usize) -
     let mut files = Vec::new();
     let mut notes = Vec::new();
     if let Some(text) = &result.text {
-        let mut body = text.as_bytes().to_vec();
-        let mut name = format!(
-            "{stem}{}",
-            if result.info["trace_only"] == true {
-                "_reconstructed.lua"
-            } else if result.info["annotated"] == true {
-                "_annotated.lua"
-            } else {
-                ".deobf.lua"
-            }
-        );
-        if body.len() > limit {
-            body = archive(&[(name.clone(), body)])?;
-            name.push_str(".zip");
+        let suffix = output_suffix(&result.info);
+        files.push((format!("{stem}{suffix}"), text.as_bytes().to_vec()));
+        if result.info["partial"].is_object() {
+            files.push((
+                format!("{stem}.partial.json"),
+                serde_json::to_vec_pretty(&result.info["partial"])?,
+            ));
+        }
+        let mut size: usize = files.iter().map(|(_, data)| data.len()).sum();
+        if size > limit {
+            let body = archive(&files)?;
+            let archive_suffix = if files.len() == 1 { suffix } else { ".partial" };
+            size = body.len();
+            files = vec![(format!("{stem}{archive_suffix}.zip"), body)];
             notes.push(
                 "The result was zipped because it exceeds the server upload limit.".to_owned(),
             );
         }
-        if body.len() > limit {
+        if size > limit {
             return Ok(Delivery{text:format!("The result is too large to upload on this server ({} lines). Run it through the CLI on your computer.",result.info["lines"].as_u64().unwrap_or(0)),..Default::default()});
         }
-        limit -= body.len();
-        files.push((name, body));
+        limit -= size;
     }
     let status = messages::verification_status(&result.info);
     if result.text.is_some() && status.is_some() {

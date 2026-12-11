@@ -8,6 +8,116 @@ use std::time::Duration;
 const SAFE: &[u8] = include_bytes!("samples/safe_vm.lua");
 const BANNER: &str = "-- Bacon Guard v0.42.0 | FORGE Protection | Build 0a89d3458f6c\n";
 
+#[test]
+#[ignore = "requires the captured LuoBu fixture via BGDEOBF_LUOBU_SAMPLE"]
+fn luobu_stateful_image_recovers_all_functions_through_worker() {
+    let data = std::fs::read(std::env::var_os("BGDEOBF_LUOBU_SAMPLE").unwrap()).unwrap();
+    let options = raw_options();
+    let detection = engine::detect(&data, options.max_bytes).unwrap();
+    assert_eq!(detection["supported"], true, "{detection}");
+    let result = runner::run(&data, &options, Duration::from_secs(120), None, None).unwrap();
+    assert_eq!(result.info["protos"], 25);
+    assert_eq!(
+        result.info["verification"]["raw_syntax"], "passed",
+        "{}",
+        result.info
+    );
+    assert_eq!(
+        result.info["fidelity"]["functions_recompiled"], 25,
+        "{}",
+        result.info
+    );
+    assert_eq!(result.info["stateful"]["regular_records"], 1178);
+    assert_eq!(result.info["stateful"]["reachable_regular_records"], 1159);
+    assert_eq!(result.info["stateful"]["compact_instructions"], 305);
+    assert!(
+        !result.info["fidelity"]["differing"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(22)),
+        "generic iterator callback was not recovered: {}",
+        result.info["fidelity"]
+    );
+    assert!(result.info.get("partial").is_none());
+    let text = result.text.unwrap();
+    assert!(!text.is_empty());
+    assert_eq!(engine::compile_check(&text).unwrap()["ok"], true);
+    let mut changed = data.clone();
+    changed[70065] ^= 1;
+    assert!(bgdeobf::stateful_image::dump_script(&changed).is_err());
+    assert!(bgdeobf::stateful_image::dump_script(&data[..data.len() - 1]).is_err());
+}
+
+#[test]
+#[ignore = "requires the private ed4875be66eb fixture via BGDEOBF_COMPACT_SAMPLE"]
+fn compact_image_returns_checked_partial_output_through_the_worker() {
+    let data = std::fs::read(std::env::var_os("BGDEOBF_COMPACT_SAMPLE").unwrap()).unwrap();
+    let options = Options {
+        trace: true,
+        ..Options::default()
+    };
+    let detection = engine::detect(&data, options.max_bytes).unwrap();
+    assert_eq!(detection["supported"], true, "{detection}");
+    let result = runner::run(&data, &options, Duration::from_secs(120), None, None).unwrap();
+    assert_eq!(result.info["unpacking"], "static");
+    assert_eq!(result.info["verification"]["raw_bytecode"], "incomplete");
+    assert_eq!(result.info["verification"]["delivered_syntax"], "passed");
+    assert_eq!(result.info["protos"], 148);
+    assert_eq!(result.info["records"], 11354);
+    let index = &result.info["partial"];
+    assert_eq!(index["entry_prototype"], 147);
+    assert_eq!(index["constant_entries"], 3664);
+    assert_eq!(index["prototypes"].as_array().unwrap().len(), 148);
+    assert_eq!(index["pages"], 290);
+    assert_eq!(
+        index["decoded_pages_sha256"],
+        "7b3b86e7e6b7ce031aeab3676f068b2f0e3aa7aaa4fb3cdf96050ae81d0388d2"
+    );
+    let paths = index["paths"].as_object().unwrap();
+    assert_eq!(index["record_links"]["147"]["linked_from_entry"], 423);
+    assert_eq!(index["record_links"]["147"]["edges"], 474);
+    assert_eq!(index["record_links"]["147"]["forks"], 31);
+    assert_eq!(index["entry_record_links"].as_array().unwrap().len(), 444);
+    for (pid, visited) in [
+        ("76", 4),
+        ("77", 4),
+        ("119", 5),
+        ("122", 7),
+        ("130", 4),
+        ("138", 4),
+        ("139", 4),
+    ] {
+        assert_eq!(
+            paths[pid]["record_ids"].as_array().map(Vec::len),
+            Some(visited)
+        );
+        assert_eq!(paths[pid]["compiler_control_flow"], "matched");
+    }
+    for (pid, count) in [("4", 1), ("13", 3), ("14", 3), ("126", 50)] {
+        assert_eq!(paths[pid]["record_ids"].as_array().unwrap().len(), count);
+    }
+    assert_eq!(paths.len(), 11);
+    let text = result.text.unwrap();
+    assert!(
+        text.contains("TextLabel") && text.contains("LayoutOrder") && text.contains("PARTIAL"),
+        "{text}"
+    );
+    assert!(result.trace.is_none());
+    assert_eq!(
+        engine::run(
+            &data,
+            &Options {
+                sandbox_only: true,
+                ..options
+            },
+            None
+        )
+        .unwrap_err()
+        .code,
+        "static_only"
+    );
+}
+
 fn raw_options() -> Options {
     Options {
         clean: false,

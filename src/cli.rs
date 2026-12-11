@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::model::{Options, Output, Progress};
+use crate::model::{output_suffix, Options, Output, Progress};
 use crate::{astutil, engine, messages, namesfile, runner};
 use clap::Parser;
 use regex::Regex;
@@ -124,7 +124,7 @@ fn argument_error(arguments: &Arguments) -> Option<&'static str> {
 
 fn generated_name(name: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(||Regex::new(r"(?i)(\.deobf\.lua|_deobf\.lua|_annotated\.lua|_reconstructed\.lua|_display\.txt|_trace\.txt|_verification\.txt|_payload\d+\.(lua|txt))$").expect("constant generated-file pattern")).is_match(name)
+    PATTERN.get_or_init(||Regex::new(r"(?i)(\.deobf\.lua|\.partial\.lua|_deobf\.lua|_annotated\.lua|_reconstructed\.lua|_display\.txt|_trace\.txt|_verification\.txt|_payload\d+\.(lua|txt))$").expect("constant generated-file pattern")).is_match(name)
 }
 
 fn path_key(path: &Path) -> String {
@@ -214,6 +214,117 @@ fn read_input(input: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn partial_index_path(lua: &Path) -> PathBuf {
+    let stem = lua.file_stem().unwrap_or_default();
+    let mut name = stem.to_os_string();
+    if !stem.to_string_lossy().to_ascii_lowercase().ends_with(".partial") {
+        name.push(".partial");
+    }
+    name.push(".json");
+    lua.with_file_name(name)
+}
+
+const JOURNAL: &str = ".bgdeobf-partial-v1";
+
+#[cfg(windows)]
+fn lock_partial_output(index: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+    File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(index.with_added_extension("lock"))
+}
+
+#[cfg(unix)]
+fn lock_partial_output(index: &Path) -> io::Result<File> {
+    let folder = index
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let lock = File::open(folder)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn finish_partial_write(stage: &Path, index: &Path, existing: bool) -> io::Result<()> {
+    let new_lua = stage.join("new.lua");
+    let new_index = stage.join("new.json");
+    let old_index = stage.join("previous.json");
+    let first_index = stage.join("no-previous-index");
+    if existing {
+        for entry in fs::read_dir(stage)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() || !matches!(
+                    entry.file_name().to_str(),
+                    Some(JOURNAL | "new.lua" | "new.json" | "previous.json" | "no-previous-index")
+                )
+            {
+                return Err(io::Error::other(
+                    "partial staging directory contains unrelated files",
+                ));
+            }
+        }
+        if !stage.join(JOURNAL).is_file() {
+            // mkdir and marker creation (or marker removal and rmdir) can be interrupted.
+            // rmdir succeeds only when there is no content to lose.
+            return fs::remove_dir(stage);
+        }
+    }
+    // Both new files were staged before publication. Only the index was renamed in this state.
+    if new_lua.try_exists()? && !new_index.try_exists()? {
+        if old_index.try_exists()? {
+            fs::rename(&old_index, index)?;
+        } else if first_index.try_exists()? && index.try_exists()? {
+            fs::remove_file(index)?;
+        }
+    }
+    // Remove the pending Lua first, so a second interruption cannot repeat the rollback.
+    for file in [new_lua, new_index, old_index, first_index, stage.join(JOURNAL)] {
+        match fs::remove_file(file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    fs::remove_dir(stage)
+}
+
+fn write_partial_files(lua: &Path, text: &[u8], index: &Path, coverage: &[u8]) -> io::Result<()> {
+    let _lock = lock_partial_output(index)?;
+    let stage = index.with_added_extension("writing");
+    if stage.try_exists()? {
+        if !fs::symlink_metadata(&stage)?.is_dir() {
+            return Err(io::Error::other("partial staging path is not a directory"));
+        }
+        finish_partial_write(&stage, index, true)?;
+    }
+    fs::create_dir(&stage)?;
+    let publish = (|| {
+        File::create_new(stage.join(JOURNAL))?;
+        let new_index = stage.join("new.json");
+        let new_lua = stage.join("new.lua");
+        fs::write(&new_index, coverage)?;
+        fs::write(&new_lua, text)?;
+        match fs::symlink_metadata(index) {
+            Ok(meta) if meta.is_file() => {
+                fs::copy(index, stage.join("previous.json"))?;
+            }
+            Ok(_) => return Err(io::Error::other("coverage output is not a regular file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                File::create_new(stage.join("no-previous-index"))?;
+            }
+            Err(e) => return Err(e),
+        }
+        fs::rename(new_index, index)?;
+        fs::rename(new_lua, lua)
+    })();
+    finish_partial_write(&stage, index, false)?;
+    publish
+}
+
 fn output_path(
     input: &Path,
     info: &Value,
@@ -221,8 +332,28 @@ fn output_path(
     directory: Option<&Path>,
     taken: &Mutex<BTreeSet<String>>,
 ) -> Result<PathBuf> {
+    let partial = info["partial"].is_object();
+    let mut reserved = taken
+        .lock()
+        .map_err(|_| Error::new("internal", "output reservation failed"))?;
+    let conflicts = |source: &str, index: &Path, reserved: &BTreeSet<String>| {
+        let index_key = path_key(index);
+        let stage = path_key(&index.with_added_extension("writing"));
+        source == index_key || reserved.contains(&index_key)
+            || Path::new(source).starts_with(&stage)
+            || reserved.iter().any(|path| Path::new(path).starts_with(&stage))
+    };
     if let Some(explicit) = &arguments.output {
         if directory.is_none() {
+            if partial {
+                let source = path_key(explicit);
+                if reserved.contains(&source) || conflicts(&source, &partial_index_path(explicit), &reserved) {
+                    return Err(Error::new(
+                        "unwritable",
+                        "The input, excerpt and coverage index must have distinct paths.",
+                    ));
+                }
+            }
             return Ok(explicit.clone());
         }
     }
@@ -234,15 +365,7 @@ fn output_path(
             .unwrap_or(OsStr::new("script"))
             .to_os_string()
     };
-    let suffix = if info["sandbox_only"] == true {
-        "_trace.txt"
-    } else if info["trace_only"] == true {
-        "_reconstructed.lua"
-    } else if info["annotated"] == true {
-        "_annotated.lua"
-    } else {
-        ".deobf.lua"
-    };
+    let suffix = output_suffix(info);
     let folder = if let Some(directory) = directory {
         directory.to_path_buf()
     } else if input == Path::new("-") {
@@ -255,9 +378,6 @@ fn output_path(
         };
         absolute.parent().unwrap_or(Path::new(".")).to_path_buf()
     };
-    let mut reserved = taken
-        .lock()
-        .map_err(|_| Error::new("internal", "output reservation failed"))?;
     let mut number = 1;
     loop {
         let mut name = stem.clone();
@@ -266,7 +386,13 @@ fn output_path(
         }
         name.push(suffix);
         let candidate = folder.join(name);
-        if reserved.insert(path_key(&candidate)) {
+        let source = path_key(&candidate);
+        let index = partial.then(|| partial_index_path(&candidate));
+        if !reserved.contains(&source)
+            && index.as_ref().is_none_or(|path| !conflicts(&source, path, &reserved))
+        {
+            reserved.insert(source);
+            reserved.extend(index.as_deref().map(path_key));
             return Ok(candidate);
         }
         number += 1;
@@ -330,7 +456,7 @@ struct FileResult {
     error: Option<Error>,
     unreadable: bool,
     seconds: f64,
-    trace_files: Vec<PathBuf>,
+    extra_files: Vec<PathBuf>,
 }
 
 fn process_file(
@@ -349,7 +475,7 @@ fn process_file(
         error: None,
         unreadable: false,
         seconds: 0.0,
-        trace_files: Vec::new(),
+        extra_files: Vec::new(),
     };
     let data = match read_input(input, options.max_bytes) {
         Ok(data) => data,
@@ -378,17 +504,26 @@ fn process_file(
         let path = output_path(input, &output.info, arguments, directory, taken)?;
         let mut extra = Vec::new();
         if let Some(text) = &output.text {
-            fs::write(&path, text.as_bytes()).map_err(|error| {
+            let write = if output.info["partial"].is_object() {
+                let index = partial_index_path(&path);
+                let data = serde_json::to_vec_pretty(&output.info["partial"])?;
+                let write = write_partial_files(&path, text.as_bytes(), &index, &data);
+                extra.push(index);
+                write
+            } else {
+                fs::write(&path, text.as_bytes())
+            };
+            write.map_err(|error| {
                 Error::new("unwritable", format!("Cannot write the result: {error}"))
             })?;
         }
         if let Some(trace) = &output.trace {
-            extra = trace_files(trace, input, &path, output.text.is_none()).map_err(|error| {
+            extra.extend(trace_files(trace, input, &path, output.text.is_none()).map_err(|error| {
                 Error::new(
                     "unwritable",
                     format!("Cannot write the result: {}", error.message),
                 )
-            })?;
+            })?);
         }
         Ok((path, output, extra))
     })();
@@ -396,7 +531,7 @@ fn process_file(
         Ok((path, output, extra)) => {
             result.output = Some(path);
             result.info = Some(output.info);
-            result.trace_files = extra;
+            result.extra_files = extra;
         }
         Err(error) => {
             result.error = Some(error);
@@ -410,6 +545,9 @@ fn short_summary(info: &Value) -> String {
     let prefix = messages::verification_status(info)
         .map(|status| format!("{status}; "))
         .unwrap_or_default();
+    if let Some(coverage) = messages::partial_coverage(info) {
+        return format!("{prefix}{coverage}");
+    }
     if info["fidelity"].is_object() {
         let fidelity = &info["fidelity"];
         let mut extra = Vec::new();
@@ -647,6 +785,8 @@ pub fn main() -> i32 {
         files
             .iter()
             .filter(|path| path.as_path() != Path::new("-"))
+            .chain(&arguments.names)
+            .chain(&arguments.responses)
             .map(|path| path_key(path))
             .collect(),
     );
@@ -683,7 +823,7 @@ pub fn main() -> i32 {
                     start.elapsed().as_secs_f64(),
                     output.display()
                 );
-                for path in result.trace_files {
+                for path in result.extra_files {
                     if path != output {
                         println!("  also written: {}", path.display());
                     }
@@ -721,7 +861,7 @@ pub fn main() -> i32 {
                     error: Some(Error::new("internal", "internal file-processing failure")),
                     unreadable: false,
                     seconds: 0.0,
-                    trace_files: Vec::new(),
+                    extra_files: Vec::new(),
                 });
                 if sender.send((index, result)).is_err() {
                     break;
@@ -852,5 +992,97 @@ mod tests {
         let path = output_path(&input, &json!({}), &arguments, None, &taken).unwrap();
         assert_eq!(path.file_name().unwrap(), "x_2.deobf.lua");
         assert_eq!(fs::read(protected).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn partial_output_avoids_a_named_coverage_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("example.txt");
+        let coverage = dir.path().join("example.partial.json");
+        let taken = Mutex::new([path_key(&input), path_key(&coverage)].into_iter().collect());
+        let args = Arguments::try_parse_from(["bgdeobf", "example.txt"]).unwrap();
+        let path = output_path(&input, &json!({"partial":{}}), &args, None, &taken).unwrap();
+        assert_eq!(path.file_name().unwrap(), "example_2.partial.lua");
+        assert!(taken.lock().unwrap().contains(&path_key(&partial_index_path(&path))));
+    }
+
+    #[test]
+    fn partial_writer_preserves_an_unowned_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let lua = dir.path().join("x.partial.lua");
+        let index = partial_index_path(&lua);
+        let stage = index.with_added_extension("writing");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("new.json"), b"{}").unwrap();
+        assert!(write_partial_files(&lua, b"Lua", &index, b"index").is_err());
+        assert_eq!(fs::read(stage.join("new.json")).unwrap(), b"{}");
+        assert!(!index.exists() && !lua.exists());
+    }
+
+    #[test]
+    fn partial_output_skips_a_transaction_containing_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("x.txt");
+        let stage = dir.path().join("x.partial.json.writing");
+        fs::create_dir(&stage).unwrap();
+        let names = stage.join("new.json");
+        fs::write(&names, b"{}").unwrap();
+        let taken = Mutex::new([path_key(&names)].into_iter().collect());
+        let mut args = Arguments::try_parse_from(["bgdeobf", "x.txt"]).unwrap();
+        let info = json!({"partial":{}});
+        let selected = output_path(&input, &info, &args, None, &taken).unwrap();
+        assert_eq!(selected.file_name().unwrap(), "x_2.partial.lua");
+        args.output = Some(dir.path().join("x.partial.lua"));
+        assert!(output_path(&input, &info, &args, None, &taken).is_err());
+    }
+
+    #[test]
+    fn failed_excerpt_write_restores_the_previous_coverage_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lua = dir.path().join("example.partial.lua");
+        let index = partial_index_path(&lua);
+        fs::create_dir(&lua).unwrap();
+        assert!(write_partial_files(&lua, b"new excerpt", &index, b"new index").is_err());
+        assert!(!index.exists());
+        fs::write(&index, b"old index").unwrap();
+        assert!(write_partial_files(&lua, b"new excerpt", &index, b"new index").is_err());
+        assert_eq!(fs::read(&index).unwrap(), b"old index");
+        assert!(lua.is_dir());
+        fs::remove_dir(&lua).unwrap();
+        write_partial_files(&lua, b"new excerpt", &index, b"new index").unwrap();
+        assert_eq!(fs::read(&lua).unwrap(), b"new excerpt");
+        assert_eq!(fs::read(&index).unwrap(), b"new index");
+    }
+
+    #[test]
+    fn retry_finishes_an_interrupted_partial_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let lua = dir.path().join("example.partial.lua");
+        let index = dir.path().join("example.partial.json");
+        let stage = dir.path().join("example.partial.json.writing");
+        fs::create_dir(&stage).unwrap();
+        File::create_new(stage.join(JOURNAL)).unwrap();
+        fs::write(stage.join("previous.json"), b"old index").unwrap();
+        fs::write(stage.join("new.lua"), b"interrupted Lua").unwrap();
+        fs::write(&lua, b"old Lua").unwrap();
+        fs::write(&index, b"interrupted index").unwrap();
+        write_partial_files(&lua, b"retry Lua", &index, b"retry index").unwrap();
+        assert_eq!(fs::read(lua).unwrap(), b"retry Lua");
+        assert_eq!(fs::read(index).unwrap(), b"retry index");
+    }
+
+    #[test]
+    fn interrupted_rollback_keeps_an_already_restored_index_when_the_retry_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let lua = dir.path().join("example.partial.lua");
+        let index = dir.path().join("example.partial.json");
+        let stage = dir.path().join("example.partial.json.writing");
+        fs::create_dir(&stage).unwrap();
+        File::create_new(stage.join(JOURNAL)).unwrap();
+        fs::write(stage.join("new.lua"), b"unpublished Lua").unwrap();
+        fs::write(&index, b"restored index").unwrap();
+        fs::create_dir(&lua).unwrap();
+        assert!(write_partial_files(&lua, b"retry Lua", &index, b"retry index").is_err());
+        assert_eq!(fs::read(index).unwrap(), b"restored index");
     }
 }

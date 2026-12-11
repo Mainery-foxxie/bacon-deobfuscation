@@ -721,6 +721,30 @@ fn make(cfg: bot::Config, backend: Arc<FakeBackend>, network: Arc<FakeNetwork>) 
 }
 
 #[tokio::test]
+#[ignore = "requires the private ed4875be66eb fixture via BGDEOBF_COMPACT_SAMPLE"]
+async fn uwu_private_compact_attachment_delivers_excerpts_and_coverage() {
+    let data = std::fs::read(std::env::var_os("BGDEOBF_COMPACT_SAMPLE").unwrap()).unwrap();
+    let cfg = config();
+    let mut attachment = file("requirements.txt");
+    attachment.size = data.len();
+    let args = bot::parse_command("!uwu", "!", "uwu").unwrap();
+    let request = bot::chat_request(&args, &[attachment], None, false);
+    let service = bgdeobf::service::Service::new(1, 1, Duration::ZERO, Duration::from_secs(120));
+    let handler = Handler::new(cfg, Arc::new(service), Arc::new(FakeNetwork { data, ..Default::default() }));
+    let mut reply = Recorder::default();
+    handler.run(&mut reply, request).await.unwrap();
+    let delivery = reply.final_.unwrap().0;
+    assert!(delivery.ok && delivery.text.contains("Verification: PARTIAL"), "{}", delivery.text);
+    let files: BTreeMap<_, _> = delivery.files.into_iter().collect();
+    let index: serde_json::Value = serde_json::from_slice(&files["requirements.partial.json"]).unwrap();
+    assert_eq!(index["paths"].as_object().unwrap().len(), 11);
+    assert_eq!(index["prototypes"].as_array().unwrap().len(), 148);
+    assert!(std::str::from_utf8(&files["requirements.partial.lua"]).unwrap().contains("TextLabel"));
+    let report = std::str::from_utf8(&files["requirements_verification.txt"]).unwrap();
+    assert!(report.contains("11 of 148") && report.contains("423 of 444 records"), "{report}");
+}
+
+#[tokio::test]
 async fn file_url_names_trace_sandbox_and_moonveil_delivery() {
     for mode in ["file", "url", "names", "trace", "sandbox", "moonveil"] {
         let backend = Arc::new(FakeBackend::default());
@@ -1171,6 +1195,7 @@ fn upload_budget_keeps_lua_and_verification_distinctions() {
     assert_eq!(d.files[0].1, b"print(\"hi\")\n");
     assert!(d.text.contains("Verification: BYTECODE CHECK PASSED"));
     assert!(d.text.contains("verification report did not fit"));
+    assert!(d.text.contains("inferred or generated"));
     assert!(d.text.contains("allowed to analyze"));
     assert!(d.text.chars().count() <= 1900);
     result.info["verification"]["delivered_syntax"] = json!("failed");
@@ -1225,6 +1250,29 @@ fn zipped_results_roundtrip_and_unuploadable_result_is_refused() {
     assert!(!d.ok);
     assert!(d.files.is_empty());
     assert!(d.text.contains("too large"));
+}
+
+#[test]
+fn partial_upload_keeps_excerpts_and_index_together_under_the_limit() {
+    let mut result = output();
+    result.info["verification"]["raw_bytecode"] = json!("incomplete");
+    result.info["verification"]["raw_applies_to_delivery"] = json!(false);
+    let index = json!({"paths":{"0":{"record_ids":vec![1;1500]}}, "prototype_count":2, "entry_prototype":1});
+    result.info["partial"] = index.clone();
+
+    let delivery = bot::package("x", &result, 1.0, 64 * 1024 + 1024).unwrap();
+    assert!(delivery.ok && delivery.text.contains("1 of 2"), "{}", delivery.text);
+    assert!(delivery.text.contains("entry point (prototype 1) is unverified"));
+    assert_eq!(delivery.files[0].0, "x.partial.zip");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&delivery.files[0].1)).unwrap();
+    let mut lua = String::new();
+    zip.by_name("x.partial.lua").unwrap().read_to_string(&mut lua).unwrap();
+    assert_eq!(lua, result.text.as_deref().unwrap());
+    let recovered: serde_json::Value = serde_json::from_reader(zip.by_name("x.partial.json").unwrap()).unwrap();
+    assert_eq!(recovered, index);
+
+    let delivery = bot::package("x", &result, 1.0, 64 * 1024 + 32).unwrap();
+    assert!(!delivery.ok && delivery.files.is_empty());
 }
 
 #[test]
@@ -1648,6 +1696,40 @@ async fn advertised_and_actual_sizes_and_names_are_bounded() {
     assert!(r.final_.unwrap().0.text.contains("unknown key"));
 }
 const NAMES_TOO_BIG: usize = 256 * 1024 + 1;
+
+#[tokio::test]
+async fn paste_notice_in_a_url_or_attachment_explains_what_was_downloaded() {
+    let backend = Arc::new(FakeBackend::default());
+    let h = make(
+        config(),
+        backend.clone(),
+        Arc::new(FakeNetwork {
+            error: Some("message_only"),
+            ..Default::default()
+        }),
+    );
+    for q in [
+        Request {
+            url: Some("https://paste.example/raw/x".into()),
+            ..Default::default()
+        },
+        Request {
+            file: Some(file("notice.lua")),
+            ..Default::default()
+        },
+    ] {
+        let mut r = Recorder::default();
+        h.run(&mut r, q).await.unwrap();
+        let d = r.final_.unwrap().0;
+        assert!(!d.ok && d.files.is_empty());
+        assert!(
+            d.text.contains("only prints a message") && d.text.contains("original"),
+            "{}",
+            d.text
+        );
+    }
+    assert!(backend.seen.lock().unwrap().is_empty());
+}
 
 #[tokio::test]
 async fn failed_source_and_attachment_downloads_are_distinguished() {

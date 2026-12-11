@@ -1714,6 +1714,77 @@ fn dynamic_cleanup_retains_runtime_protection_and_remote_behavior() {
 }
 
 #[test]
+fn literal_field_names_follow_bindings_in_default_cleanup() {
+    let source = r#"local onClose = "reserved"
+local function functionValue7(argument3: number)
+    local function inspect(argument3) return argument3 end
+    local item = { ["width"] = argument3 }
+    if argument3 == 0 then return inspect(item.width) end
+    return functionValue7(argument3 - 1) + 1
+end
+local value12 = 12
+local api = { onClose = functionValue7 }
+api.count = value12
+print(api.onClose(2), api.count, onClose, "functionValue7")
+"#;
+    let (out, stats) = static_clean(source);
+    assert_eq!(stats["names"], 3);
+    assert!(out.contains("local function onClose2(width: number)"));
+    assert!(out.contains("local function inspect(argument3) return argument3 end"));
+    assert!(out.contains("{ [\"width\"] = width }") && out.contains("onClose2(width - 1)"));
+    assert!(out.contains("{ onClose = onClose2 }") && out.contains("api.count = count"));
+    assert_eq!(run(&out), b"2\t12\treserved\tfunctionValue7\n");
+    assert_eq!(run(&out), run(source));
+    assert_eq!(
+        source_cleanup::rename_locals_source(&out).unwrap(),
+        (out, 0)
+    );
+    assert_eq!(
+        source_cleanup::clean_helpers_source(source, false)
+            .unwrap()
+            .0,
+        source
+    );
+}
+
+#[test]
+fn literal_field_names_skip_ambiguous_mutated_reflective_and_type_uses() {
+    for source in [
+        "local function functionValue7(argument2) return {left=argument2,right=argument2} end\nreturn {open=functionValue7,close=functionValue7}\n",
+        "local value2=3\nlocal t={count=value2}\nvalue2+=1\nreturn t,value2\n",
+        "local function f(argument3) return {[key]=argument3, argument3} end\nreturn f\n",
+        "local function functionValue2() return 7 end\nlocal api={onClose=functionValue2}\nlocal inspect=debug.info\nprint(inspect(api.onClose,'n'))\n",
+        "local function functionValue2() return 7 end\nlocal api={onClose=functionValue2}\nprint(_G.debug.info(api.onClose,'n'))\n",
+        "local value2=require(module)\ntype Widget = value2.Widget\nreturn {model=value2}\n",
+    ] {
+        assert_eq!(source_cleanup::rename_locals_source(source).unwrap(), (source.into(), 0));
+    }
+}
+
+#[test]
+fn literal_field_names_deduplicate_typed_metadata() {
+    let source = "local formatter: typeof(function(argument2) return {width=argument2} end) = nil\nreturn formatter,formatter\n";
+    let expected = source.replace("argument2", "width");
+    assert_eq!(
+        source_cleanup::rename_locals_source(source).unwrap(),
+        (expected.clone(), 1)
+    );
+    assert_eq!(
+        source_cleanup::rename_locals_source(&expected).unwrap(),
+        (expected, 0)
+    );
+}
+
+#[test]
+fn literal_field_names_prefer_evidence_over_generic_initializer() {
+    let source = "local value2=source.Value\nreturn {width=value2}\n";
+    assert_eq!(
+        source_cleanup::rename_locals_source(source).unwrap(),
+        ("local width=source.Value\nreturn {width=width}\n".into(), 1)
+    );
+}
+
+#[test]
 fn source_naming_reference_bindings_runtime_and_all_mutations() {
     let source="local value=lookup(('Players'))\nlocal require2=require(folder:WaitForChild('ShopClient'))\nlocal function use() return value.Name,require2.ready end\nlocal function shadow(value) return value,'value require2',{value='property'} end\nlocal a,b,properties=shadow('argument')\nprint(use(),a,b,properties.value)\n";
     let (out, stats) = static_clean(source);

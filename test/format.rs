@@ -163,6 +163,220 @@ fn numeric_fixture() -> Vec<u8> {
     s.into_bytes()
 }
 
+#[test]
+#[ignore = "requires the locally captured batch payload"]
+fn captured_variant_numeric_layout_is_recognized() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("results/batch-2026-12-11/uzhematTRy/stage3.payload.lua");
+    let source = std::fs::read(path).unwrap();
+    let layout = loader::analyze(&source).unwrap();
+    assert_eq!(layout["layout"], "numeric");
+    assert_eq!(layout["cached_frame"], true);
+    assert_eq!(layout["numeric_fields"]["record_data"], 60);
+    assert_eq!(layout["numeric_fields"]["constant_data"], 68);
+    assert_eq!(layout["numeric_fields"]["num_params"], 30);
+    assert_eq!(layout["numeric_fields"]["num_upvalues"], 22);
+    assert_eq!(layout["perm"]["0"], json!([4, 5, 8, 3, 7, 9, 2, 6, 10, 1]));
+    let script = patch::build_dump_script(&layout).unwrap();
+    astutil::parse_ast(&script).unwrap();
+    let output =
+        bgdeobf::sandbox::run_luau(&script, std::time::Duration::from_secs(30), 512, 32).unwrap();
+    let image = dump::parse_dump(&astutil::latin1(&output)).unwrap();
+    assert!(!image["protos"].as_object().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires the locally captured batch payload"]
+fn captured_stateful_layout_resolves_aliased_primitives() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("results/batch-2026-12-11/st62uag7FS/stage3.payload.lua");
+    let layout = loader::analyze(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(layout["cached_frame"], true);
+    assert_eq!(layout["stateful_records"], true);
+    let script = patch::build_dump_script(&layout).unwrap();
+    astutil::parse_ast(&script).unwrap();
+    let bytes =
+        bgdeobf::sandbox::run_luau(&script, std::time::Duration::from_secs(30), 512, 32).unwrap();
+    let image = dump::parse_dump(&astutil::latin1(&bytes)).unwrap();
+    assert!(!image["protos"].as_object().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires the locally captured batch payloads"]
+fn captured_partitioned_controllers_keep_their_closure_metadata() {
+    for slug in ["83ySh5Z0cS", "MBhGsAhjL6", "CiWW12pMoX"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "results/batch-2026-12-11/{slug}/stage3.payload.lua"
+        ));
+        let layout = loader::analyze(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(layout["stateful_records"], true, "{slug}");
+        assert!(
+            layout["ctrl_chain"].as_array().unwrap().len() > 10,
+            "{slug}"
+        );
+        assert_eq!(
+            layout["numeric_fields"]["num_upvalues"],
+            json!(match slug {
+                "83ySh5Z0cS" => 61,
+                "MBhGsAhjL6" => 54,
+                _ => 19,
+            }),
+            "{slug}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the locally captured batch payloads"]
+fn captured_partitioned_controllers_resolve_error_wrappers() {
+    for (slug, capture, prepare) in [("MBhGsAhjL6", 6, 62), ("CiWW12pMoX", 54, 7)] {
+        let path = std::path::Path::new("results/batch-2026-12-11")
+            .join(slug)
+            .join("stage3.payload.lua");
+        let layout = loader::analyze(&std::fs::read(path).unwrap()).unwrap();
+        let mut c = bgdeobf::classify::Classifier::new(&layout, Default::default(), None);
+        let branch = layout["ctrl_chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pair| pair[0] == capture)
+            .unwrap();
+        assert_eq!(
+            c.structural(&branch[1]).as_deref(),
+            Some("CAPTURE"),
+            "{slug}"
+        );
+        assert!(
+            c.matches(
+                &bgdeobf::classify::Runner::Ctrl(prepare),
+                "FORGPREP",
+                None,
+                None,
+                true
+            )
+            .unwrap(),
+            "{slug}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the locally captured batch payload"]
+fn captured_native_functions_are_mapped_to_their_prototypes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("results/batch-2026-12-11/adwd/stage3.payload.lua");
+    let layout = loader::analyze(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        layout["native_bodies"].as_object().map(|b| b.len()),
+        Some(114)
+    );
+    assert_eq!(layout["numeric_fields"]["native_handler"], 42);
+    assert_eq!(layout["numeric_fields"]["native_direct"], 39);
+    let saved = path.parent().unwrap().join("cached");
+    let image: Value =
+        serde_json::from_slice(&std::fs::read(saved.join("image.json")).unwrap()).unwrap();
+    let mapping: Value =
+        serde_json::from_slice(&std::fs::read(saved.join("mapping.json")).unwrap()).unwrap();
+    let mut program = bgdeobf::decode::decode_program(&image, &mapping, &layout).unwrap();
+    bgdeobf::native::attach(&mut program, &layout).unwrap();
+    assert_eq!(program["native_count"], 114);
+    let rendered = bgdeobf::render::render(&program, None, false).unwrap();
+    let compiled = bgdeobf::engine::compile_check(rendered["text"].as_str().unwrap()).unwrap();
+    assert_eq!(compiled["ok"], true, "{}", compiled["message"]);
+    // These two reviewed leaves exercise direct and register-based native calling conventions.
+    let probe = format!(
+        "local __bg_native_tag={{}}\n{}\n{}",
+        program["native_prelude"].as_str().unwrap(),
+        r#"
+local invoke = __bg_native_factory(1, {})
+local property = __bg_native_factory(2, {})
+local object = {value = 12}
+function object:method(x) assert(self == object); return self.value, nil, x end
+local values = table.pack(invoke(object, "method", 35))
+assert(values.n == 3 and values[1] == 12 and values[2] == nil and values[3] == 35)
+assert(property(object, "value") == 12 and property(object, "missing") == nil)
+object.value = 18
+assert(invoke(object, "method", false) == 18 and property(object, "value") == 18)
+print("native leaf checks passed")
+"#
+    );
+    let output =
+        bgdeobf::sandbox::run_luau(probe.as_bytes(), std::time::Duration::from_secs(10), 256, 1)
+            .unwrap();
+    assert_eq!(astutil::latin1(&output).trim(), "native leaf checks passed");
+}
+
+#[test]
+#[ignore = "requires the locally captured stateful payloads and saved IR"]
+fn captured_packed_functions_preserve_method_calls_and_nil_returns() {
+    for slug in ["MBhGsAhjL6", "CiWW12pMoX"] {
+        let folder = std::path::Path::new("results/batch-2026-12-11").join(slug);
+        let layout =
+            loader::analyze(&std::fs::read(folder.join("stage3.payload.lua")).unwrap()).unwrap();
+        let image: Value =
+            serde_json::from_slice(&std::fs::read(folder.join("stateful/image.json")).unwrap())
+                .unwrap();
+        let mapping: Value =
+            serde_json::from_slice(&std::fs::read(folder.join("stateful/mapping.json")).unwrap())
+                .unwrap();
+        let program = bgdeobf::decode::decode_program(&image, &mapping, &layout).unwrap();
+        assert_eq!(program["packed_count"], 12, "{slug}");
+        assert!(
+            program["protos"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|p| !p["decoded"].as_object().unwrap().is_empty()),
+            "{slug}"
+        );
+        let rendered = bgdeobf::render::render(&program, None, false).unwrap();
+        let checked = bgdeobf::engine::compile_check(rendered["text"].as_str().unwrap()).unwrap();
+        assert_eq!(checked["ok"], true, "{slug}: {}", checked["message"]);
+        let protos = std::collections::BTreeMap::from([(
+            0,
+            bgdeobf::ir::Proto::parse(&program["protos"]["0"]).unwrap(),
+        )]);
+        let mut printer = bgdeobf::printer::Printer::new(
+            bgdeobf::gen::Generator::new(protos),
+            Default::default(),
+            Default::default(),
+            false,
+        );
+        let leaf = std::rc::Rc::new(bgdeobf::ir::Expr::Func {
+            pid: 0,
+            caps: vec![],
+        });
+        let function = printer
+            .ex(&leaf, &bgdeobf::printer::Scope::new(None, false), "", 0)
+            .unwrap();
+        let probe = format!(
+            "local invoke={}\n{}",
+            function,
+            r#"
+local object={value=12}
+function object:method(x) assert(self==object); return self.value,nil,x end
+local values=table.pack(invoke(object,"method",35))
+assert(values.n==3 and values[1]==12 and values[2]==nil and values[3]==35)
+object.value=18
+assert(invoke(object,"method",false)==18)
+print("packed leaf checks passed")
+"#
+        );
+        let output = bgdeobf::sandbox::run_luau(
+            probe.as_bytes(),
+            std::time::Duration::from_secs(10),
+            256,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            astutil::latin1(&output).trim(),
+            "packed leaf checks passed",
+            "{slug}"
+        );
+    }
+}
+
 fn masked_numeric_fixture() -> String {
     let mut source = astutil::latin1(&numeric_fixture());
     source = source.replace("[11] = function(id) return records[id] end,", "");
@@ -183,6 +397,75 @@ fn masked_numeric_fixture() -> String {
         "local function fields(v) return {bit32.bxor(v[1],proto[29]),v[2],bit32.bxor(v[3],proto[30]),bit32.bxor(v[4],proto[30]),bit32.bxor(v[5],proto[30]),v[6],v[7],bit32.bxor(v[8],proto[31]),v[9],v[10]} end; local function pack(v) local t=fields(v); for i=11,#v do t[i]=pack(v[i]) end; return t end; return pack(v)",
     );
     source
+}
+
+#[test]
+fn compact_numeric_frame_is_identified_by_its_own_dispatch_loop() {
+    let source =
+        astutil::latin1(&numeric_fixture()).replace(&"numeric structural padding ".repeat(650), "");
+    assert!(source.len() < 15000);
+    let layout = loader::analyze(source.as_bytes()).unwrap();
+    assert_eq!(layout["layout"], "numeric");
+    assert_eq!(layout["numeric_fields"]["record_reader"], 11);
+    assert_eq!(layout["sem_index"], 2);
+}
+
+#[test]
+fn one_numeric_frame_can_own_two_dispatch_loops() {
+    let mut source = String::from_utf8(numeric_fixture()).unwrap();
+    let start = source.find("while true do\n").unwrap();
+    let last_line = "pc = nxt\n            end";
+    let end = source[start..].find(last_line).unwrap() + start + last_line.len();
+    let second = format!(
+        "\n            if false then\n{}\n            end",
+        &source[start..end]
+    );
+    source.insert_str(end, &second);
+    let layout = loader::analyze(source.as_bytes()).unwrap();
+    assert_eq!(layout["numeric_fields"]["record_reader"], 11);
+    assert_eq!(layout["sem_index"], 2);
+}
+
+#[test]
+fn factory_cached_record_reader_is_static_only_and_requires_its_own_writeback() {
+    let mut source = astutil::latin1(&numeric_fixture());
+    let start = source.find("local reader = proto[11]").unwrap();
+    let end = start
+        + source[start..].find("proto[11] = reader end").unwrap()
+        + "proto[11] = reader end".len();
+    let init = source[start..end].replace("proto[11]", "readerCache[proto]");
+    source.replace_range(start..end, "");
+    source = source.replace(
+        "local function make(proto, up)",
+        &format!("local readerCache = {{}}\nlocal function make(proto, up)\n{init}"),
+    );
+    source = source.replace(
+        "local fetch = proto[20]",
+        "local fetch = function(id) return reader(id), false end",
+    );
+    let layout = loader::analyze(source.as_bytes()).unwrap();
+    assert_eq!(layout["static_only"], true);
+    assert_eq!(layout["sem_index"], 2);
+    assert!(patch::build_dump_script(&layout).is_err());
+    assert_eq!(
+        bgdeobf::engine::detect(source.as_bytes(), source.len()).unwrap()["supported"],
+        false
+    );
+    let options = bgdeobf::model::Options {
+        sandbox_only: true,
+        ..Default::default()
+    };
+    let before_trace =
+        |stage: &str| assert_ne!(stage, "sandbox", "static-only layout reached the tracer");
+    let error = bgdeobf::engine::run(source.as_bytes(), &options, Some(&before_trace)).unwrap_err();
+    assert_eq!(error.code, "static_only");
+    for changed in [
+        source.replace("readerCache[proto] = reader", "readerCache[up] = reader"),
+        source.replace("return reader(id), false", "return other(id), false"),
+    ] {
+        assert_ne!(changed, source);
+        assert!(loader::analyze(changed.as_bytes()).is_err());
+    }
 }
 
 #[test]
@@ -383,6 +666,37 @@ fn numeric_loader_derives_every_dump_field_and_produces_reference_dump() {
         dump::parse_dump(&astutil::latin1(&out.out)).unwrap(),
         reference["dump"]
     );
+}
+
+#[test]
+fn named_frame_initialization_preserves_junk_edge_mixing() {
+    let source = include_str!("samples/safe_vm.lua")
+        .replace(
+            "return function(...)",
+            "return function(...) proto.dispatchFormat=0",
+        )
+        .replace("dispatchFormat = 0", "dispatchFormat = nil")
+        .replace(
+            "local function mix(a, b, c, rf, hf, aux) return 0 end",
+            "local function mix(a, b, c, rf, hf, aux) return 5 end",
+        )
+        .replace(
+            "local records = {",
+            "local records = { [0]={255,0,0,0,0,0,0,0,4,4294967295},",
+        )
+        .replace("entry = 1", "entry = 0")
+        .replace("instructionCount = 7", "instructionCount = 8");
+    let layout = loader::analyze(source.as_bytes()).unwrap();
+    let script = patch::build_dump_script(&layout).unwrap();
+    let out =
+        bgdeobf::sandbox::run_luau(&script, std::time::Duration::from_secs(10), 256, 1).unwrap();
+    let image = dump::parse_dump(&astutil::latin1(&out)).unwrap();
+    assert_eq!(image["protos"]["0"]["recs"]["0"]["mix"], 5);
+    let mapping = json!({});
+    let record = bgdeobf::decode::Decoder::new(&image, &mapping, &layout)
+        .decode(0, 0)
+        .unwrap();
+    assert_eq!(record["nxt"], 1);
 }
 
 fn check_authorized_numeric_artifact(sample: &str) {
@@ -631,6 +945,20 @@ fn dump_all_record_and_constant_kinds() {
     ] {
         assert!(dump::parse_dump(&text.replace(from, to)).is_err(), "{to}");
     }
+}
+
+#[test]
+fn dump_accounts_for_unlinked_records_without_treating_them_as_instructions() {
+    let text = "N 1 xorkey 0 main 0\nS \nP 0 np=0 va=0 nup=0 ms=1 entry=0 df=0 vf=0 nrec=2\nH 0 \nR 0 0 sem=0 ded=- pat=- raw=1,0,0,1,0,0,0,0,4294967295,4294967295 parts= mix=-\nU 0 7 -1,28,15,9\n";
+    let image = dump::parse_dump(text).unwrap();
+    assert_eq!(
+        image["protos"]["0"]["unlinked"]["7"],
+        json!([-1, 28, 15, 9])
+    );
+    assert_eq!(image["protos"]["0"]["recs"].as_object().unwrap().len(), 1);
+    assert!(dump::parse_dump(&text.replace("U 0 7", "U 0 0")).is_err());
+    assert!(dump::parse_dump(&format!("{text}U 0 7 -1,28,15,9\n")).is_err());
+    assert!(dump::parse_dump(&text.replace("nrec=2", "nrec=3")).is_err());
 }
 
 #[test]

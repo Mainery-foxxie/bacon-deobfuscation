@@ -57,6 +57,7 @@ fn folders_are_sorted_nonrecursive_and_skip_generated_artifacts() {
         "c.luau",
         "notes.md",
         "a.deobf.lua",
+        "a.PARTIAL.LUA",
         "a_trace.txt",
         "B_VERIFICATION.TXT",
         "c_payload12.lua",
@@ -75,6 +76,51 @@ fn folders_are_sorted_nonrecursive_and_skip_generated_artifacts() {
         .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
         .collect();
     assert_eq!(names, ["a.txt", "b.lua", "c.luau"]);
+}
+
+#[test]
+#[ignore = "requires the private ed4875be66eb fixture via BGDEOBF_COMPACT_SAMPLE"]
+fn compact_input_writes_excerpts_and_index_beside_each_other() {
+    let directory = tempfile::tempdir().unwrap();
+    let sample = std::env::var_os("BGDEOBF_COMPACT_SAMPLE").unwrap();
+    let input = directory.path().join("renamed.txt");
+    fs::copy(sample, &input).unwrap();
+    let output = command(directory.path()).arg(&input).output().unwrap();
+    success(&output);
+    let summary = String::from_utf8_lossy(&output.stdout);
+    assert!(summary.contains("11 of 148") && summary.contains("423 of 444 records"), "{summary}");
+    assert_eq!(file_names(directory.path()), ["renamed.partial.json", "renamed.partial.lua", "renamed.txt"]);
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(directory.path().join("renamed.partial.json")).unwrap()).unwrap();
+    assert_eq!(json["paths"].as_object().unwrap().len(), 11);
+
+    let names = directory.path().join("renamed.partial.json");
+    let responses = directory.path().join("renamed_2.partial.json");
+    fs::write(&names, b"{}").unwrap();
+    fs::write(&responses, b"{}").unwrap();
+    let output = command(directory.path()).arg(&input).arg("--names").arg(&names)
+        .args(["--trace", "--responses"]).arg(&responses).output().unwrap();
+    success(&output);
+    assert!(fs::read(&names).unwrap() == b"{}", "coverage replaced --names");
+    assert!(fs::read(&responses).unwrap() == b"{}", "coverage replaced --responses");
+    assert!(directory.path().join("renamed_3.partial.lua").is_file());
+    assert!(directory.path().join("renamed_3.partial.json").is_file());
+}
+
+#[test]
+fn sandbox_stops_if_the_ast_tool_cannot_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let parser = dir.path().join(if cfg!(windows) { "luau-ast.exe" } else { "luau-ast" });
+    fs::write(&parser, b"invalid executable").unwrap();
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&parser, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(dir.path().join("example.lua"), b"return 1").unwrap();
+    let output = command(dir.path()).env("BGDEOBF_LUAU_DIR", dir.path())
+        .args(["example.lua", "--sandbox", "--in-process"]).output().unwrap();
+    assert!(!output.status.success(), "traced without a working parser");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("... sandbox"));
+    assert!(!dir.path().join("example_trace.txt").exists());
 }
 
 #[test]
@@ -305,6 +351,40 @@ fn real_cli_single_output_folder_and_unverified_summary_work() {
         fs::read(directory.path().join("direct.lua")).unwrap(),
         fs::read(directory.path().join("nested/fixture.deobf.lua")).unwrap()
     );
+}
+
+#[test]
+fn paste_notice_detect_and_deobfuscate_explain_the_missing_source() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("notice.lua"),
+        include_bytes!("fixtures/paste_notice.lua"),
+    )
+    .unwrap();
+    for detect in [true, false] {
+        let mut cmd = command(directory.path());
+        if detect {
+            cmd.arg("--detect");
+        }
+        let output = cmd.args(["--json", "notice.lua"]).output().unwrap();
+        assert!(!output.status.success());
+        if detect {
+            let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(rows[0]["kind"], "message_only");
+            assert_eq!(rows[0]["supported"], false);
+            assert!(rows[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("only prints a message"));
+        } else {
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostic.contains("only prints a message") && diagnostic.contains("original"),
+                "{diagnostic}"
+            );
+        }
+        assert!(!directory.path().join("notice.deobf.lua").exists());
+    }
 }
 
 #[test]

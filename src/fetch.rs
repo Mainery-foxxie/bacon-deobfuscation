@@ -12,7 +12,7 @@ use std::{
 };
 use url::Url;
 
-pub const USER_AGENT: &str = "bgdeobf-bot/1.0 (script fetch)";
+pub const USER_AGENT: &str = "Delta";
 pub const ROBLOX_PASTE_HOST: &str = "paste-web.baconbossscript.workers.dev";
 fn error(code: &str, msg: &str) -> Error {
     Error::new(code, msg)
@@ -384,6 +384,7 @@ pub fn decode_body(body: &[u8], encoding: &str, content_type: &str, max: usize) 
     {
         return Err(error("html", "that is a web page, not a raw file"));
     }
+    crate::paste_envelope::check_notice(&out)?;
     Ok(out)
 }
 
@@ -410,16 +411,7 @@ async fn one(
         if budget.is_zero() {
             return Err(timeout_error());
         }
-        let agent = if user_agent == USER_AGENT
-            && host
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(ROBLOX_PASTE_HOST)
-        {
-            "Roblox/WinInet"
-        } else {
-            user_agent
-        };
-        let response = transport.get(&u, &addresses, max, budget, agent).await?;
+        let response = transport.get(&u, &addresses, max, budget, user_agent).await?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .location
@@ -491,7 +483,7 @@ pub async fn fetch_with_agent(
     .map_err(|_| timeout_error())
     .and_then(|r| r)
     .map_err(|e| {
-        if matches!(e.code.as_str(), "too_big" | "loader") {
+        if matches!(e.code.as_str(), "too_big" | "loader" | "message_only") {
             e
         } else {
             Error::new("loader", e.message)
@@ -550,7 +542,7 @@ mod connection_tests {
         assert!(headers.contains("host: public.invalid:"));
         assert!(headers.contains("cache-control: no-cache"));
         assert!(headers.contains("accept-encoding: gzip, identity"));
-        assert!(headers.contains("user-agent: bgdeobf-bot/1.0 (script fetch)"));
+        assert!(headers.contains("user-agent: delta"));
         assert!(!headers.contains("cookie:"));
     }
 

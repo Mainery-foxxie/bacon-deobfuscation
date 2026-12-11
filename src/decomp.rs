@@ -251,14 +251,14 @@ pub fn annotate(f: &mut Function) -> Result<()> {
         let a = &n.a;
         let k = n.kind.as_str();
         let (r, w) = match k {
-            "LOADK" | "LOADN" | "LOADB" | "LOADNIL" | "GETIMPORT" | "GETUPVAL" | "NEWTABLE"
-            | "DUPTABLE" => (vec![], vec![a.a]),
+            "LOADK" | "LOADN" | "LOADB" | "LOADNIL" | "GETIMPORT" | "GETGLOBAL" | "GETUPVAL"
+            | "NEWTABLE" | "DUPTABLE" => (vec![], vec![a.a]),
             "MOVE" | "GETTABLEKS" | "LENGTH" | "NOT" | "MINUS" | "GETTABLEN" | "ORK" | "ANDK" => {
                 (vec![a.b], vec![a.a])
             }
             "SETTABLEKS" | "SETTABLEN" => (vec![a.a, a.b], vec![]),
             "SELF" => (vec![a.b], vec![a.a + 1, a.a]),
-            "SETUPVAL" => (vec![a.a], vec![]),
+            "SETUPVAL" | "SETGLOBAL" => (vec![a.a], vec![]),
             "OR" | "AND" | "GETTABLE" => (vec![a.b, a.c], vec![a.a]),
             "GETVARARGS" => (vec![], (0..(a.b - 1).max(0)).map(|i| a.a + i).collect()),
             "CONCAT" => ((a.b..=a.c).collect(), vec![a.a]),

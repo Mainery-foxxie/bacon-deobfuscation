@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
+mod operands;
 
 pub const RAWF: [&str; 10] = ["op", "ef", "A", "B", "C", "RF", "HF", "AUX", "NXT", "ALT"];
 pub const FIELDS: [&str; 6] = ["A", "B", "C", "RF", "HF", "AUX"];
@@ -273,6 +274,7 @@ pub fn hoist_loop_reads(
 #[derive(Clone)]
 pub enum Runner {
     Simple(i64),
+    Remapped(i64, Value),
     Ctrl(i64),
     Block(Value),
     Whole(i64, Value),
@@ -290,6 +292,7 @@ pub struct Classifier {
     loc: BTreeMap<String, String>,
     nil_locs: Vec<String>,
     env_table: V,
+    error_helpers: BTreeMap<String, Value>,
 }
 impl Classifier {
     pub fn new(loader: &Value, domains: Domains, deadline: Option<Instant>) -> Self {
@@ -362,6 +365,26 @@ impl Classifier {
         }
         let mut interp = Interp::new(60000);
         interp.deadline = deadline;
+        let error_helpers = loader["funcs"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, f)| {
+                let body = array(&f["body"]["body"]);
+                if array(&f["args"]).len() != 1 || body.len() != 1 || ty(&body[0]) != "AstStatExpr"
+                {
+                    return None;
+                }
+                let call = unparen(&body[0]["expr"]);
+                let args = array(&call["args"]);
+                (ty(call) == "AstExprCall"
+                    && unparen(&call["func"])["global"] == "error"
+                    && args.len() == 2
+                    && loc_of(&args[0]) == Some(location(&f["args"][0]))
+                    && cn(&args[1]) == Some(0.0))
+                .then(|| (key.clone(), f.clone()))
+            })
+            .collect();
         Self {
             loader: loader.clone(),
             interp,
@@ -372,7 +395,8 @@ impl Classifier {
             mapping: json!({"simple":{},"hot":{},"ctrl":{},"ded":{},"junk":loader["junk_op"],"unknown":[]}),
             loc,
             nil_locs,
-            env_table: V::table(),
+            env_table: refspec::opaque("ENV", &[]),
+            error_helpers,
         }
     }
     fn check_time(&self) -> Result<()> {
@@ -444,9 +468,31 @@ impl Classifier {
         for l in &self.nil_locs {
             env.declare(l.clone(), V::Nil);
         }
-        for (role, value) in self.values(st, None) {
-            if let Some(l) = self.loc.get(&role) {
-                env.declare(l.clone(), value);
+        let mut values = self.values(st, None);
+        if self.loader["cached_frame"] == true {
+            let proto = V::table();
+            if let Some(field) = self.loader["numeric_fields"]["cache_mode"].as_i64() {
+                proto.set(V::Num(field as f64), V::Num(1.0))?;
+            }
+            values.insert("PROTO".into(), proto);
+        }
+        for (role, value) in &values {
+            if let Some(l) = self.loc.get(role) {
+                env.declare(l.clone(), value.clone());
+            }
+        }
+        if let Some(aliases) = self.loader["role_aliases"].as_object() {
+            for (local, role) in aliases {
+                if let Some(value) = role.as_str().and_then(|role| values.get(role)) {
+                    env.declare(local.clone(), value.clone());
+                }
+            }
+        }
+        if let Some(bindings) = self.loader["scalar_bindings"].as_object() {
+            for (local, value) in bindings {
+                let value = crate::model::decode_number(value)
+                    .map_err(|e| crate::luavm::unsupported(e.message))?;
+                env.declare(local.clone(), V::Num(value));
             }
         }
         for l in &self.profile_tables {
@@ -458,6 +504,12 @@ impl Classifier {
                     env.declare(k.clone(), V::host("mkfn", |_, _| Ok(vec![])));
                 }
             }
+        }
+        for (key, function) in &self.error_helpers {
+            env.declare(
+                key.clone(),
+                V::function(function.clone(), env.cells.clone()),
+            );
         }
         for item in array(&self.loader["simple_table_items"]) {
             let local = &item[0];
@@ -513,6 +565,42 @@ impl Classifier {
         let mut env = self.seed(st)?;
         let mut ret = None;
         match runner {
+            Runner::Remapped(op, mapping) => {
+                let mut values = self.values(st, Some(*op));
+                for (target, transform) in mapping
+                    .as_object()
+                    .ok_or_else(|| crate::luavm::unsupported("invalid operand map"))?
+                {
+                    let source = transform[0]
+                        .as_str()
+                        .ok_or_else(|| crate::luavm::unsupported("invalid operand source"))?;
+                    let mask = transform[1]
+                        .as_u64()
+                        .ok_or_else(|| crate::luavm::unsupported("invalid operand mask"))?;
+                    let value = st.f[target];
+                    values.insert(
+                        source.into(),
+                        V::Num(if mask == 0 {
+                            value
+                        } else {
+                            (value as u32 ^ mask as u32) as f64
+                        }),
+                    );
+                }
+                let args = array(&self.loader["call_roles"]["SIMPLE"])
+                    .iter()
+                    .map(|role| {
+                        values
+                            .get(role.as_str().unwrap_or(""))
+                            .cloned()
+                            .unwrap_or(V::Nil)
+                    })
+                    .collect();
+                self.interp.call(
+                    V::function(self.loader["simple_fn"].clone(), env.cells),
+                    args,
+                )?;
+            }
             Runner::Simple(op) => {
                 let roles = &self.loader["call_roles"]["SIMPLE"];
                 let args = self.args_for(roles, st, Some(*op));
@@ -634,6 +722,23 @@ impl Classifier {
             let seed = 7919 * t as u64 + 13;
             let mut reference = State::new(name, seed, domain, variant, t).map_err(vmerr)?;
             let mut got = State::new(name, seed, domain, variant, t).map_err(vmerr)?;
+            if self.loader["packed_frame"] == true {
+                // Packed frames have no mutable record cache to recycle on return.
+                reference.clr = false;
+                got.clr = false;
+            }
+            if self.loader["cached_frame"] == true {
+                // This VM tags reference captures; both trial states use the same representation.
+                for state in [&reference, &got] {
+                    for index in 0..12 {
+                        state
+                            .up
+                            .get(&V::Num(index as f64))
+                            .and_then(|value| value.set(V::Num(4.0), state.tag.clone()))
+                            .map_err(vmerr)?;
+                    }
+                }
+            }
             let ref_result = reference.run().and_then(|_| {
                 if !strict && refspec::has_normalize(name) {
                     reference.normalize()
@@ -663,7 +768,10 @@ impl Classifier {
                     return Ok(false);
                 }
             };
-            if a != b {
+            if a != b
+                || self.loader["packed_frame"] == true
+                    && reference.ret.is_some() != got.ret.is_some()
+            {
                 return Ok(false);
             }
         }
@@ -747,10 +855,23 @@ impl Classifier {
         names.into_iter().filter(|n| strip_fixed(n).0 == name).min()
     }
     pub fn structural(&self, body: &Value) -> Option<String> {
+        let has_role = |node: &Value, role: &str| {
+            loc(node).is_some_and(|key| {
+                self.loc.get(role) == Some(&key) || self.loader["role_aliases"][&key] == role
+            })
+        };
         let stmts = array(&body["body"]);
-        if stmts.len() == 1 && ty(&stmts[0]) == "AstStatExpr" {
+        if !stmts.is_empty()
+            && ty(&stmts[0]) == "AstStatExpr"
+            && stmts[1..]
+                .iter()
+                .all(|statement| ty(statement) == "AstStatReturn")
+        {
             let e = unparen(&stmts[0]["expr"]);
-            if ty(e) == "AstExprCall" && unparen(&e["func"])["global"] == "error" {
+            if ty(e) == "AstExprCall"
+                && (unparen(&e["func"])["global"] == "error"
+                    || loc(&e["func"]).is_some_and(|key| self.error_helpers.contains_key(&key)))
+            {
                 return Some("CAPTURE".into());
             }
         }
@@ -765,16 +886,13 @@ impl Classifier {
             if self.loader["layout"] == "numeric" && ty(node) == "AstExprIndexExpr" {
                 nup |= cn(&node["index"]) == self.loader["numeric_fields"]["num_upvalues"].as_f64();
                 let base = unparen(&node["expr"]);
-                if ty(base) == "AstExprIndexExpr"
-                    && loc(&base["expr"]) == self.loc.get("PROTO").cloned()
-                {
+                if ty(base) == "AstExprIndexExpr" && has_role(&base["expr"], "PROTO") {
                     children |=
                         cn(&base["index"]) == self.loader["numeric_fields"]["children"].as_f64();
                 }
             }
             if ty(node) == "AstExprCall" {
-                kget |= self.loc.contains_key("KGET")
-                    && loc(&node["func"]) == self.loc.get("KGET").cloned();
+                kget |= has_role(&node["func"], "KGET");
             }
             forin |= ty(node) == "AstStatForIn";
         }
@@ -802,6 +920,30 @@ impl Classifier {
             let key = format!("op:{op}");
             let runner = Runner::Simple(op);
             let names = self.find(&runner, Some(&key), true, None)?;
+            // Encoded register reads can both yield nil in an untransformed NOP trial.
+            if names.is_empty() || names.iter().any(|name| name == "NOP") {
+                if let Some((name, operands)) = operands::infer(self, op)? {
+                    if self.matches(
+                        &Runner::Remapped(op, operands.clone()),
+                        &name,
+                        None,
+                        None,
+                        true,
+                    )? {
+                        self.mapping["simple"][op.to_string()] =
+                            json!({"name":name,"operands":operands});
+                        continue;
+                    }
+                }
+                if names.iter().any(|name| name == "NOP") {
+                    self.unknown(
+                        "simple",
+                        op,
+                        "NOP trial is inconclusive; register effects were not established",
+                    );
+                    continue;
+                }
+            }
             if !names.is_empty() {
                 if let Some(n) = self.pick(names, "simple", op) {
                     self.mapping["simple"][op.to_string()] = json!(n);
@@ -862,6 +1004,33 @@ impl Classifier {
     }
     fn classify_ded(&mut self, ti: i64, key: i64, f: &Value) -> Result<()> {
         let where_ = format!("ded{ti}");
+        let roles = &self.loader["call_roles"][format!("D{}", if ti == 6 { 5 } else { ti })];
+        let rec_loc = array(roles)
+            .iter()
+            .position(|role| role == "REC")
+            .and_then(|index| array(&f["args"]).get(index))
+            .map(location)
+            .ok_or_else(|| err(format!("{where_}: record argument role is missing")))?;
+        let mut f = f.clone();
+        let mut scalars = self.loader["scalar_bindings"].clone();
+        if let Some(scalars) = scalars.as_object_mut() {
+            let mut nodes = vec![];
+            walk(&f, &mut nodes);
+            for n in nodes {
+                let targets = match ty(n) {
+                    "AstStatAssign" => array(&n["vars"]).iter().collect(),
+                    "AstStatCompoundAssign" => vec![&n["var"]],
+                    _ => Vec::new(),
+                };
+                for target in targets {
+                    if let Some(key) = loc(target) {
+                        scalars.remove(&key);
+                    }
+                }
+            }
+        }
+        fold_record_indexes(&mut f, &rec_loc, &scalars);
+        let f = &f;
         let body = array(&f["body"]["body"]);
         if ti == 1 {
             let names = self.find(&Runner::Whole(1, f.clone()), None, false, None)?;
@@ -873,16 +1042,39 @@ impl Classifier {
         if body.iter().any(|s| ty(s) == "AstStatWhile") {
             return self.classify_loop_ded(ti, key, f);
         }
-        let blocks: Vec<_> = body
+        let mut blocks: Vec<_> = body
             .iter()
             .filter(|s| ty(s) == "AstStatBlock")
             .cloned()
             .collect();
-        let tail: Vec<_> = body
+        let mut tail: Vec<_> = body
             .iter()
             .filter(|s| ty(s) != "AstStatBlock")
             .cloned()
             .collect();
+        if tail.iter().any(|s| ty(s) != "AstStatReturn") {
+            // Some builds omit do/end around each contiguous record-part operation.
+            let mut groups: Vec<Vec<Value>> = vec![];
+            let mut valid = true;
+            for statement in body {
+                if part_read(statement, &rec_loc).is_some() {
+                    groups.push(vec![]);
+                }
+                if let Some(group) = groups.last_mut() {
+                    group.push(statement.clone());
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                blocks = groups
+                    .into_iter()
+                    .map(|body| json!({"type":"AstStatBlock","body":body}))
+                    .collect();
+                tail.clear();
+            }
+        }
         if blocks.is_empty() {
             self.unknown(&where_, key, "no micro-operations");
             return Ok(());
@@ -891,7 +1083,6 @@ impl Classifier {
             self.unknown(&where_, key, "unexpected statements in handler body");
             return Ok(());
         }
-        let rec_loc = location(&f["args"][0]);
         let mut micro = vec![];
         for (k, block) in blocks.iter().enumerate() {
             let mut nodes = vec![];
@@ -943,7 +1134,12 @@ impl Classifier {
             self.unknown(&where_, key, "loop handler shape not recognised");
             return Ok(());
         }
-        let rec_loc = location(&f["args"][0]);
+        let roles = &self.loader["call_roles"][format!("D{}", if ti == 6 { 5 } else { ti })];
+        let rec_index = array(roles)
+            .iter()
+            .position(|role| role == "REC")
+            .ok_or_else(|| err("loop handler has no record argument"))?;
+        let rec_loc = location(&f["args"][rec_index]);
         let (mut var_part, mut part_of, mut reads) =
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let mut others = vec![];
@@ -1102,6 +1298,45 @@ impl Classifier {
         Ok(())
     }
 }
+fn fold_record_indexes(node: &mut Value, rec_loc: &str, scalars: &Value) {
+    fn constant(node: &Value, scalars: &Value) -> Option<u32> {
+        let node = unparen(node);
+        if let Some(n) = cn(node).or_else(|| loc(node).and_then(|key| scalars[&key].as_f64())) {
+            return (n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= u32::MAX as f64)
+                .then_some(n as u32);
+        }
+        if ty(node) == "AstExprCall" && node["self"] != true {
+            let f = unparen(&node["func"]);
+            if ty(f) == "AstExprIndexName"
+                && unparen(&f["expr"])["global"] == "bit32"
+                && f["index"] == "bxor"
+            {
+                return array(&node["args"])
+                    .iter()
+                    .try_fold(0, |value, arg| Some(value ^ constant(arg, scalars)?));
+            }
+        }
+        None
+    }
+    if ty(node) == "AstExprIndexExpr" && loc(&node["expr"]).as_deref() == Some(rec_loc) {
+        if let Some(index) = constant(&node["index"], scalars) {
+            node["index"] = json!({"type":"AstExprConstantNumber","value":index,"location":node["index"]["location"]});
+        }
+    }
+    match node {
+        Value::Object(fields) => {
+            for child in fields.values_mut() {
+                fold_record_indexes(child, rec_loc, scalars);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                fold_record_indexes(child, rec_loc, scalars);
+            }
+        }
+        _ => {}
+    }
+}
 fn loc_of(v: &Value) -> Option<String> {
     loc(v)
 }
@@ -1127,5 +1362,7 @@ pub fn classify(loader: &Value, dump: &Value, timeout: Duration) -> Result<Value
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| Error::new("timeout", "invalid classification timeout"))?;
-    Classifier::new(loader, domains, Some(deadline)).classify_all(&ops)
+    let mut loader = loader.clone();
+    loader["scalar_bindings"] = dump["scalars"].clone();
+    Classifier::new(&loader, domains, Some(deadline)).classify_all(&ops)
 }

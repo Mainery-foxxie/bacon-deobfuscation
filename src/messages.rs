@@ -30,9 +30,13 @@ pub fn scrub(text: &str) -> String {
 }
 
 pub fn explain(code: &str, detail: &str) -> String {
+    if code == "unwritable" {
+        return scrub(detail);
+    }
     let base=match code {
         "empty"=>"The file is empty.","too_big"=>"The file is too large.","binary"=>"This file isn't text (it looks like binary / bytecode).",
         "syntax"=>"This file isn't valid Luau (it may be truncated or copied incorrectly). Send the original file.",
+        "message_only"=>"This Lua file only prints a message. It contains no protected script to recover. Ask the uploader for the original .lua file.",
         "setup"=>"The Luau tools were not found on this machine (check the lua_bin folder or BGDEOBF_LUAU_DIR).",
         "unsupported"=>"This script isn't a Bacon Guard / FORGE or MoonVeil build I recognize, or it uses parts I don't understand yet, so I won't guess.",
         "timeout"=>"The job went over the time limit and was stopped.","sandbox"=>"The loader couldn't be opened in the sandbox (the script is damaged, truncated, or an unsupported version).",
@@ -143,6 +147,9 @@ pub fn verification_status(info: &Value) -> Option<String> {
     if v["delivered_syntax"] == "failed" {
         return Some("FAILED".into());
     }
+    if info["partial"].is_object() {
+        return Some("PARTIAL".into());
+    }
     let f = &info["fidelity"];
     let functions = n(f, "functions");
     let accepted = n(f, "identical")
@@ -167,6 +174,25 @@ pub fn verification_status(info: &Value) -> Option<String> {
         }
         .into(),
     )
+}
+
+pub(crate) fn partial_coverage(info: &Value) -> Option<String> {
+    let index = info.get("partial")?;
+    let paths = index.get("paths")?.as_object()?.len();
+    let total = index.get("prototype_count")?.as_u64()?;
+    let entry = index.get("entry_prototype")?.as_u64()?;
+    let mut summary = format!(
+        "Helper paths recovered for {paths} of {total} prototypes; the entry point (prototype {entry}) is unverified."
+    );
+    if let (Some(linked), Some(records)) = (
+        index["record_links"][entry.to_string()]["linked_from_entry"].as_u64(),
+        index["entry_record_links"].as_array(),
+    ) {
+        summary.push_str(&format!(
+            " Stored links connect {linked} of {} records from its entry.", records.len()
+        ));
+    }
+    Some(summary)
 }
 
 pub fn verification_report(info: &Value) -> String {
@@ -202,7 +228,9 @@ pub fn verification_report(info: &Value) -> String {
         "Raw bytecode comparison: {}",
         s(v, "raw_bytecode", "not run")
     ));
-    if f.get("functions_recompiled").is_some() {
+    if let Some(coverage) = partial_coverage(info) {
+        out.push(coverage);
+    } else if f.get("functions_recompiled").is_some() {
         out.push(format!(
             "Functions: {} decoded, {} recompiled; {} accepted, {} differ",
             n(f, "functions"),
@@ -223,7 +251,18 @@ pub fn verification_report(info: &Value) -> String {
     } else {
         out.push("Function comparison coverage: unavailable".into());
     }
-    out.push(if yes(info,"annotated") {"Scope: checks apply to the unannotated copy; the delivered annotated file is not runnable."} else if v["raw_applies_to_delivery"]==false {"Scope: the raw bytecode comparison does not cover the cleaned file."} else if yes(v,"raw_applies_to_delivery") {"Scope: raw checks apply to the delivered Lua, where available."} else {"Scope: unknown; delivery coverage was not recorded."}.into());
+    let scope = if info["partial"].is_object() {
+        "Scope: the excerpts cover individual helper bodies; their outer bindings and whole-program equivalence are unverified."
+    } else if yes(info, "annotated") {
+        "Scope: checks apply to the unannotated copy; the delivered annotated file is not runnable."
+    } else if v["raw_applies_to_delivery"] == false {
+        "Scope: the raw bytecode comparison does not cover the cleaned file."
+    } else if yes(v, "raw_applies_to_delivery") {
+        "Scope: raw checks apply to the delivered Lua, where available."
+    } else {
+        "Scope: unknown; delivery coverage was not recorded."
+    };
+    out.push(scope.into());
     let trace = s(v, "fake_trace", "not run");
     out.push(format!(
         "Fake Roblox trace: {}",
@@ -299,12 +338,18 @@ pub fn verdict_markdown(info: &Value, markdown: bool) -> Vec<String> {
         } else {
             "No Bacon Guard banner, but the VM structure was recognized".into()
         });
-        out.push(format!(
-            "{} functions, {} VM instructions, {} output lines",
-            n(info, "protos"),
-            n(info, "records"),
-            n(info, "lines")
-        ));
+        if let Some(coverage) = partial_coverage(info) {
+            out.push(coverage);
+            out.push(format!(
+                "{} VM instruction records indexed; {} lines of helper excerpts",
+                n(info, "records"), n(info, "lines")
+            ));
+        } else {
+            out.push(format!(
+                "{} functions, {} VM instructions, {} output lines",
+                n(info, "protos"), n(info, "records"), n(info, "lines")
+            ));
+        }
         let c = &info["cleaned"];
         if c.is_object() && !c.as_object().unwrap().is_empty() {
             let mut what = Vec::new();
@@ -332,7 +377,12 @@ pub fn verdict_markdown(info: &Value, markdown: bool) -> Vec<String> {
             verification_status(info).unwrap_or_else(|| "PARTIAL".into())
         ));
         let f = &info["fidelity"];
-        if f.is_object() {
+        if info["partial"].is_object() {
+            out.push(format!(
+                "Helper excerpt syntax: {}",
+                s(&info["verification"], "delivered_syntax", "not run")
+            ));
+        } else if f.is_object() {
             let mut line = format!(
                 "Bytecode check{}: {}/{} functions identical",
                 if c.is_object() {
@@ -375,6 +425,7 @@ pub fn verdict_markdown(info: &Value, markdown: bool) -> Vec<String> {
 
 pub fn explain_fetch(code: &str, detail: &str, max_mb: f64) -> String {
     match code {
+        "message_only"=>format!("Download succeeded. {}", explain(code, "")),
         "html"=>"That URL points to a web page, not a raw file. Use the **Raw** link (e.g. raw.githubusercontent.com or pastebin.com/raw/...).".into(),
         "too_big"=>format!("The file at that URL is too large (max {max_mb} MB)."),"empty"=>"The file at that URL is empty.".into(),"timeout"=>"The server at that URL took too long to respond.".into(),
         "loader"=>format!("That URL gives a loader that only runs inside Roblox (the paste host's \"Secure Runtime Envelope\"), not the script itself. I asked for the script link written in it, but {}. That link is signed for one IP address and expires quickly, and the host may give it only to a real Roblox client. Try the original raw URL again, or attach the script file to the command (the README shows how to dump it yourself from an executor).",if detail.is_empty(){"it did not give the script"}else{detail.trim_end_matches('.')}),

@@ -424,6 +424,51 @@ end"#;
         .profile_tables
         .is_empty());
 }
+#[test]
+fn cached_controller_resolves_constant_reader_in_its_own_scope() {
+    let root = parse("local R,A,RF,KGET\nlocal reader,mask\nlocal function handler() R[bit32.bxor(A,mask)]=reader(RF) end");
+    let b = &root["body"];
+    let mut roles = serde_json::Map::new();
+    for (i, role) in ["REGS", "A", "RF", "KGET"].iter().enumerate() {
+        roles.insert((*role).into(), b[0]["vars"][i].clone());
+    }
+    let alias = luavm::location(&b[1]["vars"][0]);
+    let mask = luavm::location(&b[1]["vars"][1]);
+    let layout = json!({"role_local":roles,"role_aliases":{alias:"KGET"},"scalar_bindings":{mask:0},"frame_body":[],"simple_table_items":[]});
+    let mut c = classify::Classifier::new(&layout, Default::default(), None);
+    assert!(c
+        .matches(
+            &classify::Runner::Block(b[2]["func"]["body"].clone()),
+            "LOADK",
+            None,
+            None,
+            true
+        )
+        .unwrap());
+    assert!(!c
+        .matches(
+            &classify::Runner::Block(b[2]["func"]["body"].clone()),
+            "LOADN",
+            None,
+            None,
+            true
+        )
+        .unwrap());
+}
+
+#[test]
+fn cached_handlers_read_tagged_upvalues_and_return_without_running_recycle_hooks() {
+    for (text, roles, spec) in [
+        ("local R,A,B,UP\nlocal tag={}\nlocal function handler() local box=UP[B]; R[A]=if type(box)=='table' and rawget(box,4)==tag then box[1][box[2]] else box end", vec!["REGS","A","B","UP"], "GETUPVAL"),
+        ("local R,A,B,TOP,REC,CLR,PROTO\nlocal tag={}\nlocal function handler() if CLR then table.clear(REC) end; PROTO[5]={}; return table.unpack(R,A,if B==0 then TOP else A+B-2) end", vec!["REGS","A","B","TOP","REC","CLR","PROTO"], "RETURN"),
+    ] {
+        let (mut layout, body, _) = seed_loader(text, &roles);
+        layout["cached_frame"] = json!(true);
+        let mut c = classify::Classifier::new(&layout, Default::default(), None);
+        assert!(c.matches(&classify::Runner::Block(body),spec,None,None,true).unwrap(),"{spec}");
+    }
+}
+
 const INNER_LOOP: &str = r#"local function handler(rec, regs, dec, nxt, top)
  local p0=rec[11];local a=dec(p0)
  local p2=rec[13];local b,c=dec(p2)
@@ -504,6 +549,17 @@ fn numeric_closures_use_derived_proto_fields() {
     }
 }
 #[test]
+fn capture_marker_allows_unreachable_partition_return() {
+    let c = classify::Classifier::new(&json!({"role_local":{}}), Default::default(), None);
+    let root = parse(
+        "local function h(nxt,top) error('capture cannot dispatch',0); return nxt,top,nil end",
+    );
+    assert_eq!(
+        c.structural(&root["body"][0]["func"]["body"]).as_deref(),
+        Some("CAPTURE")
+    );
+}
+#[test]
 fn safe_fixture_mapping_and_complete_program_match_python_golden() {
     let golden: Value =
         serde_json::from_str(include_str!("fixtures/safe_vm_reference.json")).unwrap();
@@ -582,6 +638,109 @@ fn hf_selectors_and_fixed_call_handlers_are_classified_by_behavior() {
         ("CALL".into(), json!({"B":3,"C":2}))
     );
 }
+
+#[test]
+fn permuted_xor_operands_are_classified_and_decoded_in_logical_order() {
+    let root = parse("local handlers={[87]=function(r,a,b,c) r[bit32.bxor(b,38)]=r[bit32.bxor(c,12)]-r[bit32.bxor(a,93)] end}\nlocal function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) local handler=handlers[op];handler(r,a,b,c) end");
+    let mut l = simple_loader("local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) end");
+    l["simple_fn"] = root["body"][1]["func"].clone();
+    l["simple_table_items"] = json!([[
+        root["body"][0]["vars"][0],
+        [[87, root["body"][0]["values"][0]["items"][0]["value"]]]
+    ]]);
+    let m = classify::classify(
+        &l,
+        &json!({"protos":{},"simple":[87]}),
+        std::time::Duration::from_secs(15),
+    )
+    .unwrap();
+    assert_eq!(m["unknown"], json!([]));
+    assert_eq!(m["simple"]["87"]["name"], "SUB");
+    let d = dump(vec![rec(87, 89, 36, 11, 0, 1, json!([]))], 0);
+    let decoded = decode::Decoder::new(&d, &m, &layout())
+        .decode(0, 0)
+        .unwrap();
+    assert_eq!(decoded["ins"][0][0], "SUB");
+    assert_eq!(decoded["ins"][0][1]["A"], 2);
+    assert_eq!(decoded["ins"][0][1]["B"], 7);
+    assert_eq!(decoded["ins"][0][1]["C"], 4);
+}
+
+#[test]
+fn encoded_move_outside_trial_registers_is_not_classified_as_nop() {
+    let root=parse("local handlers={[87]=function(r,a,b) r[bit32.bxor(b,123)]=r[bit32.bxor(a,211)];return end}\nlocal function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) handlers[op](r,a,b) end");
+    let mut l = simple_loader("local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) end");
+    l["simple_fn"] = root["body"][1]["func"].clone();
+    l["simple_table_items"] = json!([[
+        root["body"][0]["vars"][0],
+        [[87, root["body"][0]["values"][0]["items"][0]["value"]]]
+    ]]);
+    let m = classify::classify(
+        &l,
+        &json!({"protos":{},"simple":[87]}),
+        std::time::Duration::from_secs(15),
+    )
+    .unwrap();
+    let d = dump(vec![rec(87, 212, 121, 0, 0, 1, json!([]))], 0);
+    let decoded = decode::Decoder::new(&d, &m, &layout())
+        .decode(0, 0)
+        .unwrap();
+    assert_eq!(decoded["ins"][0][0], "MOVE");
+    assert_eq!(decoded["ins"][0][1]["A"], 2);
+    assert_eq!(decoded["ins"][0][1]["B"], 7);
+}
+
+#[test]
+fn inconclusive_masked_register_effects_remain_unknown() {
+    let root=parse("local handlers={[87]=function(r,a,b) if a>=0 then r[bit32.bxor(b,123)]=r[bit32.bxor(a,211)] end end}\nlocal function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) handlers[op](r,a,b) end");
+    let mut l = simple_loader("local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) end");
+    l["simple_fn"] = root["body"][1]["func"].clone();
+    l["simple_table_items"] = json!([[
+        root["body"][0]["vars"][0],
+        [[87, root["body"][0]["values"][0]["items"][0]["value"]]]
+    ]]);
+    let m = classify::classify(
+        &l,
+        &json!({"protos":{},"simple":[87]}),
+        std::time::Duration::from_secs(15),
+    )
+    .unwrap();
+    assert!(m["simple"]["87"].is_null(), "{m}");
+    assert!(!m["unknown"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn global_handlers_preserve_environment_reads_and_writes() {
+    for (statement, expected) in [
+        ("r[a]=e[k(aux)]", "GETGLOBAL"),
+        ("e[k(aux)]=r[a]", "SETGLOBAL"),
+    ] {
+        let l = simple_loader(&format!(
+            "local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) {statement} end"
+        ));
+        let m = classify::classify(
+            &l,
+            &json!({"protos":{},"simple":[50]}),
+            std::time::Duration::from_secs(15),
+        )
+        .unwrap();
+        assert_eq!(m["simple"]["50"], expected, "{statement}: {m}");
+    }
+}
+
+#[test]
+fn dedicated_record_masks_are_not_folded_across_writes() {
+    for mutation in ["mask=1;", "local function change() mask=1 end;change();"] {
+        let root=parse(&format!("local mask\nlocal function h(rec,r,dec,top) do {mutation} local part=rec[bit32.bxor(12,mask)];local a,b=dec(part);r[a]=r[b] end return top end"));
+        let mut l = layout();
+        l["ded_decl"] = json!({"2":[[99,root["body"][1]["func"]]]});
+        l["call_roles"] = json!({"D2":["REC","REGS","FUSED","TOP"]});
+        let d = json!({"protos":{},"simple":[],"scalars":{luavm::location(&root["body"][0]["vars"][0]):0}});
+        let m = classify::classify(&l, &d, std::time::Duration::from_secs(15)).unwrap();
+        assert!(m["ded"]["2:99"].is_null(), "mutation {mutation}: {m}");
+        assert!(!m["unknown"].as_array().unwrap().is_empty());
+    }
+}
 #[test]
 fn dedicated_fused_numeric_loop_is_classified_and_expanded() {
     let source = r#"local function h(rec,R,dec,nxt,top)
@@ -622,6 +781,23 @@ end end"#;
         p["protos"]["0"]["decoded"][(1u64 << 40).to_string()]["ctrl"][0],
         "FORNLOOP"
     );
+}
+
+#[test]
+fn dedicated_handlers_resolve_masked_parts_and_shuffled_record_arguments() {
+    for (family, roles, source, expected) in [
+        (2, vec!["REC","REGS","FUSED","TOP"], "local mask\nlocal function h(rec,r,dec,top) do local part=rec[bit32.bxor(11,mask)];local a,b=dec(part);r[a]=r[b] end return top end", json!([["MOVE",0,{},false]])),
+        (6, vec!["FUSED","REC","REGS"], "local mask\nlocal function h(dec,rec,r) local part=rec[bit32.bxor(11,mask)];local a,b=dec(part);r[a]=r[b];local part=rec[bit32.bxor(12,mask)];local a,b,c=dec(part);do r[a]=r[b]-r[c] end end", json!([["MOVE",0,{},false],["SUB",1,{},false]])),
+    ] {
+        let root=parse(source);
+        let mut l=layout();
+        l["ded_decl"]=json!({family.to_string():[[99,root["body"][1]["func"]]]});
+        l["call_roles"]=json!({format!("D{}",if family==6 {5} else {family}):roles});
+        let d=json!({"protos":{},"simple":[],"scalars":{luavm::location(&root["body"][0]["vars"][0]):0}});
+        let m=classify::classify(&l,&d,std::time::Duration::from_secs(15)).unwrap();
+        assert_eq!(m["unknown"],json!([]),"family {family}");
+        assert_eq!(m["ded"][format!("{family}:99")],expected);
+    }
 }
 #[test]
 fn lua_host_primitives_numeric_format_and_tagged_constants() {

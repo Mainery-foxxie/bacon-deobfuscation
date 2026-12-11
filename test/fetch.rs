@@ -189,6 +189,31 @@ fn envelope_origin_ambiguity_and_encoded_values() {
             Some(link.into())
         );
     }
+    // Boot-link variant: /api/boot/<slug>?k=JWT fetched via a named concat variable.
+    let boot = "https://paste.example/api/boot/myscript?k=eyJhbGciOiJIUzI1NiJ9.eyJpZCI6MX0.sig-1_2";
+    for (key, step) in [(139u32, 19u32), (42, 31)] {
+        let hex = boot
+            .bytes()
+            .enumerate()
+            .map(|(i, b)| format!("{:02x}", (u32::from(b) + key + i as u32 * step) % 256))
+            .collect::<String>();
+        let text = format!("local g,p,k,i,t,c,h=game,pcall,{key},0,{{}},string.char,\"{hex}\";h:gsub(\"..\",function(x)t[i+1]=c((tonumber(x,16)-(k+i*{step}))%256)i=i+1 end);local u,o,s=table.concat(t),false,nil;g:HttpGet(u)");
+        assert_eq!(
+            paste_envelope::stream_url(text.as_bytes(), page).unwrap(),
+            Some(boot.into())
+        );
+    }
+    // A different variable at the HttpGet call must not be accepted.
+    let hex = boot
+        .bytes()
+        .enumerate()
+        .map(|(i, b)| format!("{:02x}", (u32::from(b) + 139 + i as u32 * 19) % 256))
+        .collect::<String>();
+    let text = format!("local g,p,k,i,t,c,h=game,pcall,139,0,{{}},string.char,\"{hex}\";h:gsub(\"..\",function(x)t[i+1]=c((tonumber(x,16)-(k+i*19))%256)i=i+1 end);local u,o,s=table.concat(t),false,nil;g:HttpGet(v)");
+    assert_eq!(
+        paste_envelope::stream_url(text.as_bytes(), page).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -299,6 +324,50 @@ async fn get(net: &Net, url: &str, max: usize) -> Result<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn paste_notice_stops_at_the_response_that_only_prints_a_message() {
+    let notice = include_bytes!("fixtures/paste_notice.lua");
+    let page = "https://paste.example/raw/x";
+    let link = "https://paste.example/api/stream/x";
+    for followup in [false, true] {
+        let mut net = Net::default();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(notice).unwrap();
+        let response = HttpReply {
+            encoding: "gzip".into(),
+            ..reply(gzip.finish().unwrap())
+        };
+        if followup {
+            net.answers.insert(page.into(), reply(envelope(link)));
+            net.answers.insert(link.into(), response);
+        } else {
+            net.answers.insert(page.into(), response);
+        }
+        assert_eq!(
+            get(&net, page, 1024).await.unwrap_err().code,
+            "message_only"
+        );
+        assert_eq!(
+            net.calls.lock().unwrap().len(),
+            if followup { 2 } else { 1 }
+        );
+    }
+    for script in [
+        [notice.as_slice(), b"\nreturn getResult()"].concat(),
+        b"--[[ Bacon Guard | fixture ]]\n(warn or print)(readMessage())".to_vec(),
+        b"--[[ Bacon Guard | fixture ]]\n(warn or print)(\"one\" .. getResult() .. \"two\")"
+            .to_vec(),
+        b"--[[ Bacon Guard | fixture ]]\nreturn 'useful data'".to_vec(),
+        b"print('a normal short script')".to_vec(),
+    ] {
+        let net = Net {
+            answers: HashMap::from([(page.into(), reply(script.clone()))]),
+            ..Default::default()
+        };
+        assert_eq!(get(&net, page, 1024).await.unwrap(), script);
+    }
+}
+
+#[tokio::test]
 async fn redirects_use_validated_addresses_and_current_host_headers() {
     let mut net = Net::default();
     let start = "https://public.test/x";
@@ -309,7 +378,7 @@ async fn redirects_use_validated_addresses_and_current_host_headers() {
     let calls = net.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].2, fetch::USER_AGENT);
-    assert_eq!(calls[1].2, "Roblox/WinInet");
+    assert_eq!(calls[1].2, "Delta");
     assert_eq!(calls[0].1, vec!["8.8.8.8:443".parse().unwrap()]);
     assert_eq!(net.resolutions.lock().unwrap().len(), 2);
 }
@@ -1065,7 +1134,7 @@ async fn four_redirect_agent_cases_and_compressed_redirect_content_headers_are_f
             ordinary,
             bacon.as_str(),
             fetch::USER_AGENT,
-            "Roblox/WinInet",
+            "Delta",
         ),
         (
             bacon.as_str(),

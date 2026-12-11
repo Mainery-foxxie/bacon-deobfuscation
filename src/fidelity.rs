@@ -229,6 +229,8 @@ fn otok(p: &Value, name: &str, v: &Value) -> Result<Option<String>> {
             format!("IMP:{path}")
         }
         "GETTABLEKS" => format!("GT:{}", kname(p, aux)),
+        "GETGLOBAL" => format!("GG:{}", kname(p, aux)),
+        "SETGLOBAL" => format!("SG:{}", kname(p, aux)),
         "SETTABLEKS" => format!("ST:{}", kname(p, aux)),
         "SELF" => format!("NC:{}", kname(p, aux)),
         "GETTABLE" => "GT[]".into(),
@@ -434,7 +436,7 @@ pub fn unq(s: Option<&str>) -> String {
     }
     s.to_owned()
 }
-fn parse_luau(text: &str) -> Result<BTreeMap<u64, Vec<String>>> {
+pub(crate) fn parse_luau(text: &str) -> Result<BTreeMap<u64, Vec<String>>> {
     let mut functions = BTreeMap::new();
     let mut current = None;
     for line in text.lines() {
@@ -522,6 +524,8 @@ fn compiler_nodes(lines: &[String]) -> Result<Graph> {
                 }
             }
             "GETTABLEKS" => Some(format!("GT:{}", unq(an))),
+            "GETGLOBAL" => Some(format!("GG:{}", unq(an))),
+            "SETGLOBAL" => Some(format!("SG:{}", unq(an))),
             "SETTABLEKS" => Some(format!("ST:{}", unq(an))),
             "NAMECALL" => Some(format!("NC:{}", unq(an))),
             "GETTABLE" => Some("GT[]".into()),
@@ -1190,8 +1194,8 @@ fn dead_loads(p: &Value, protos: &serde_json::Map<String, Value>) -> Result<Hash
             return Err(fail("invalid register operands"));
         }
         match n.op.as_str() {
-            "LOADK" | "LOADN" | "LOADB" | "LOADNIL" | "GETIMPORT" | "GETUPVAL" | "NEWTABLE"
-            | "DUPTABLE" => n.writes = vec![x],
+            "LOADK" | "LOADN" | "LOADB" | "LOADNIL" | "GETIMPORT" | "GETGLOBAL" | "GETUPVAL"
+            | "NEWTABLE" | "DUPTABLE" => n.writes = vec![x],
             "MOVE" => {
                 n.reads = vec![b];
                 n.writes = vec![x];
@@ -1205,7 +1209,7 @@ fn dead_loads(p: &Value, protos: &serde_json::Map<String, Value>) -> Result<Hash
                 n.reads = vec![b];
                 n.writes = vec![x + 1, x];
             }
-            "SETUPVAL" => n.reads = vec![x],
+            "SETUPVAL" | "SETGLOBAL" => n.reads = vec![x],
             "LENGTH" | "NOT" | "MINUS" | "GETTABLEN" | "ORK" | "ANDK" => {
                 n.reads = vec![b];
                 n.writes = vec![x];
@@ -1544,6 +1548,12 @@ fn dead_loads(p: &Value, protos: &serde_json::Map<String, Value>) -> Result<Hash
     }
     Ok(dead)
 }
+pub(crate) fn helper_flow_matches(proto: &Value, instructions: &[String]) -> Result<bool> {
+    let original = orig_nodes(proto, &HashSet::new())?;
+    let compiled = compiler_nodes(instructions)?;
+    Ok(canon(&original, &[]) == canon(&compiled, &[]))
+}
+
 pub fn compare(program: &Value, bytecode_text: &str) -> Result<Value> {
     let protos = program["protos"]
         .as_object()

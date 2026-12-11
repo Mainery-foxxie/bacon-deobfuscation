@@ -1,0 +1,8 @@
+/target/
+/results/
+/.superpowers/
+/.env
+/.env.*
+!/.env.example
+__pycache__/
+*.py[cod]

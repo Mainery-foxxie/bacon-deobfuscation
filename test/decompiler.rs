@@ -2752,6 +2752,262 @@ fn nested_upvalue_capture_and_vararg_function_metadata() {
 }
 
 #[test]
+fn global_reads_are_not_moved_across_environment_writes() {
+    for key in ["counter", "global-key"] {
+        let p = main_code(
+            vec![
+                i("LOADN", json!({"rf":41}), None),
+                i("SETGLOBAL", json!({}), None),
+                i("GETGLOBAL", json!({"A":1}), None),
+                i("LOADN", json!({"rf":42}), None),
+                i("SETGLOBAL", json!({}), None),
+                i("GETGLOBAL", json!({"A":2}), None),
+                i("RETURN", json!({"A":1,"B":3}), None),
+            ],
+            vec![s(key)],
+        );
+        let source = syntax_output(&p);
+        let probe = format!(
+            r#"local f=assert(loadstring({}))
+local backing={{}}
+setfenv(f,setmetatable({{getfenv=getfenv}},{{
+ __index=function(_,k) print("read",k);return backing[k] end,
+ __newindex=function(_,k,v) print("write",k,v);backing[k]=v end
+}}))
+print(f())"#,
+            decomp::lua_str(source.as_bytes())
+        );
+        assert_eq!(
+            run(&probe),
+            format!("write\t{key}\t41\nread\t{key}\nwrite\t{key}\t42\nread\t{key}\n41\t42\n"),
+            "{source}"
+        );
+        if key == "counter" {
+            assert_eq!(
+                fidelity::compare(&p, &compile(&source)).unwrap()["differing"],
+                json!([])
+            );
+        }
+    }
+}
+
+#[test]
+fn global_underscore_is_not_shadowed_by_discarded_call_results() {
+    let p = main_code(
+        vec![
+            i("GETIMPORT", json!({"aux":imp(&[0])}), None),
+            i("CALL", json!({"B":1,"C":3}), None),
+            i("SETGLOBAL", json!({"A":1,"aux":1}), None),
+            i("RETURN", json!({"B":1}), None),
+        ],
+        vec![s("helper"), s("_")],
+    );
+    let source = syntax_output(&p);
+    let probe=format!("local f=assert(loadstring({}));local env={{helper=function() return 1,41 end}};setfenv(f,env);f();print(env._)",decomp::lua_str(source.as_bytes()));
+    assert_eq!(run(&probe), "41\n", "{source}");
+}
+
+#[test]
+fn native_closure_keeps_reference_captures_and_nil_results() {
+    for (mode, expected) in [(0, "7\t7\tnil\t10\n"), (1, "8\t7\tnil\t10\n")] {
+        let mut p = program(vec![
+            proto(
+                vec![
+                    op!("LOADN", A = 0, rf = 7),
+                    op!("NEWCLOSURE", A = 1, rf = 0),
+                    op!("CAPTURE", A = mode, B = 0),
+                    op!("MOVE", A = 2, B = 1),
+                    op!("LOADN", A = 3, rf = 10),
+                    op!("CALL", A = 2, B = 2, C = 4),
+                    op!("GETIMPORT", A = 5, aux = 1073741824),
+                    op!("MOVE", A = 6, B = 0),
+                    op!("MOVE", A = 7, B = 2),
+                    op!("MOVE", A = 8, B = 3),
+                    op!("MOVE", A = 9, B = 4),
+                    op!("CALL", A = 5, B = 5, C = 1),
+                    op!("RETURN", B = 1),
+                ],
+                vec![s("print")],
+                0,
+                0,
+                vec![1],
+            ),
+            proto(vec![], vec![], 1, 1, vec![]),
+        ]);
+        p["protos"]["1"]["native"] = json!(true);
+        p["native_prelude"] = json!("local function __bg_native_factory(id, up) assert(id == 1); return function(x) local cell=up[0]; local old=cell[1][cell[2]]; cell[1][cell[2]]=old+1; return old,nil,x end end");
+        let text = syntax_output(&p);
+        assert_eq!(run(&text), expected, "capture mode {mode}");
+    }
+}
+
+#[test]
+fn shared_boolean_rhs_keeps_one_compiled_read_and_falsey_results() {
+    use ir::*;
+    let mut g = gen::Generator::new(BTreeMap::new());
+    let c = g.ctx.web("param", Some(0), 0);
+    g.ctx.webs[c].name = Some("enabled".into());
+    let v = g.ctx.web("param", Some(0), 0);
+    g.ctx.webs[v].name = Some("first".into());
+    let t = g.ctx.web("param", Some(0), 0);
+    g.ctx.webs[t].name = Some("source".into());
+    let w = g.ctx.web("var", Some(0), 0);
+    let tail = vec![
+        Stmt::Assign(var(w), idx(var(t), Key::Str("flag".into()))),
+        Stmt::Call(e(Expr::Call {
+            func: e(Expr::Imp(vec!["consume".into()])),
+            args: vec![var(w)],
+            method: None,
+        })),
+    ];
+    let body = vec![
+        Stmt::Local(w, None),
+        Stmt::If(
+            var(c),
+            vec![
+                Stmt::Assign(var(w), var(v)),
+                Stmt::If(var(w), tail.clone(), vec![]),
+            ],
+            tail,
+        ),
+        Stmt::Return(vec![var(w)]),
+    ];
+    let body = post::post_passes(body, &mut g.ctx, Some(0)).unwrap();
+    let mut printer = printer::Printer::new(g, Default::default(), Default::default(), false);
+    let source = format!(
+        "local function consume(_) end\nlocal function check(enabled, first, source)\n{}\nend\n",
+        printer
+            .block(&body, &printer::Scope::new(None, false), "\t")
+            .unwrap()
+            .join("\n")
+    );
+    let listing = compile(&source);
+    assert_eq!(
+        listing
+            .lines()
+            .filter(|l| l.contains("GETTABLEKS") && l.contains("['flag']"))
+            .count(),
+        1,
+        "{source}"
+    );
+    assert_eq!(run(&(source+"for _,a in {false,true} do for _,b in {false,true,42} do local calls=0;local t=setmetatable({}, {__index=function() calls+=1;return 'next' end}); local x=check(a,b,t);assert(x==(if not a or b then 'next' else false));assert(calls==(if not a or b then 1 else 0));end end;assert(check(true,nil,{flag='next'})==nil);print('ok')")),"ok\n");
+}
+
+#[test]
+fn shared_boolean_rhs_merges_separately_allocated_branch_locals() {
+    use ir::*;
+    let mut g = gen::Generator::new(BTreeMap::new());
+    let enabled = g.ctx.web("param", Some(0), 0);
+    g.ctx.webs[enabled].name = Some("enabled".into());
+    let first = g.ctx.web("param", Some(0), 0);
+    g.ctx.webs[first].name = Some("first".into());
+    let source = g.ctx.web("param", Some(0), 0);
+    g.ctx.webs[source].name = Some("source".into());
+    let w = g.ctx.web("var", Some(0), 0);
+    let x = g.ctx.web("var", Some(0), 0);
+    let y = g.ctx.web("var", Some(0), 0);
+    g.ctx.webs[x].keep = true;
+    g.ctx.webs[y].keep = true;
+    let branch = |local| {
+        vec![
+            Stmt::Assign(var(w), not(idx(var(source), Key::Str("flag".into())))),
+            Stmt::If(
+                not(var(w)),
+                vec![
+                    Stmt::Local(local, Some(idx(var(source), Key::Str("count".into())))),
+                    Stmt::Assign(var(w), bin(">=", var(local), number(5.0))),
+                ],
+                vec![],
+            ),
+        ]
+    };
+    let body = vec![
+        Stmt::Local(w, None),
+        Stmt::If(
+            var(enabled),
+            vec![
+                Stmt::Assign(var(w), var(first)),
+                Stmt::If(var(w), branch(x), vec![]),
+            ],
+            branch(y),
+        ),
+        Stmt::Return(vec![var(w)]),
+    ];
+    let body = post::post_passes(body, &mut g.ctx, Some(0)).unwrap();
+    let mut printer = printer::Printer::new(g, Default::default(), Default::default(), false);
+    let source = format!(
+        "local function check(enabled,first,source)\n{}\nend\n",
+        printer
+            .block(&body, &printer::Scope::new(None, false), "\t")
+            .unwrap()
+            .join("\n")
+    );
+    let listing = compile(&source);
+    assert_eq!(
+        listing
+            .lines()
+            .filter(|l| l.contains("GETTABLEKS") && l.contains("['flag']"))
+            .count(),
+        1,
+        "{source}"
+    );
+    assert_eq!(run(&(source+"for _,a in {false,true} do for _,b in {false,true,42} do for _,flag in {false,true} do for _,count in {0,6} do local reads=0;local t=setmetatable({}, {__index=function(_,k) reads+=1;return if k=='flag' then flag else count end});local value=check(a,b,t);assert(value==(if not a or b then (not flag or count>=5) else b));assert(reads==(if not a or b then (if flag then 2 else 1) else 0));end end end end;assert(check(true,nil,{})==nil);print('ok')")),"ok\n");
+}
+
+#[test]
+fn pending_call_precedes_later_upvalue_arithmetic() {
+    let p = program(vec![
+        proto(
+            vec![
+                op!("GETIMPORT", A = 0, aux = imp(&[0])),
+                op!("NEWCLOSURE", A = 1, rf = 0),
+                op!("CAPTURE", A = 1, B = 0),
+                op!("RETURN", A = 1, B = 2),
+            ],
+            vec![s("value")],
+            0,
+            0,
+            vec![1],
+        ),
+        proto(
+            vec![
+                op!("GETUPVAL", A = 8, B = 0),
+                op!("ADDK", A = 7, B = 8, C = 0),
+                op!("MOVE", A = 6, B = 0),
+                op!("GETIMPORT", A = 5, aux = imp(&[1])),
+                op!("CALL", A = 5, B = 3, C = 2),
+                op!("GETUPVAL", A = 9, B = 0),
+                op!("ADDK", A = 8, B = 9, C = 0),
+                op!("MOVE", A = 7, B = 0),
+                op!("GETIMPORT", A = 6, aux = imp(&[2])),
+                op!("CALL", A = 6, B = 3, C = 2),
+                op!("SUB", A = 1, B = 5, C = 6),
+                op!("RETURN", A = 1, B = 2),
+            ],
+            vec![num(7039), s("first"), s("second")],
+            1,
+            1,
+            vec![],
+        ),
+    ]);
+    let text = syntax_output(&p);
+    let source = format!(
+        r#"
+local log={{}}
+local value=setmetatable({{}},{{__add=function() log[#log+1]="add";return 1 end}})
+local function first(a,b) log[#log+1]="first";return a+b end
+local function second(a,b) log[#log+1]="second";return a+b end
+local f=(function()
+{text}
+end)()
+assert(f(5)==0)
+print(table.concat(log,","))
+"#
+    );
+    assert_eq!(run(&source), "add,first,add,second\n", "{text}");
+}
+
+#[test]
 fn event_parameter_hints_and_clone_names() {
     let mut g = gen::Generator::new(BTreeMap::new());
     let child = ir::Proto::parse(&proto(

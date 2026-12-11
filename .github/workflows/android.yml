@@ -1,0 +1,40 @@
+name: Android compilation
+
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'Cargo.*'
+      - 'tools/**'
+      - 'test/fixtures/paste_delivery.lua'
+      - '.github/workflows/android.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'Cargo.*'
+      - 'tools/**'
+      - 'test/fixtures/paste_delivery.lua'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check capture and Termux setup scripts
+        run: node --test tools/fetch_paste.test.cjs tools/setup-termux.test.cjs
+      - name: Install Android Rust target
+        run: rustup target add aarch64-linux-android
+      - name: Check CLI and bot for Android
+        shell: bash
+        run: |
+          export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          test -x "$CC_aarch64_linux_android"
+          cargo check --locked -j 1 --bins --target aarch64-linux-android

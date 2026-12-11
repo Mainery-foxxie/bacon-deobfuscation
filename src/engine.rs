@@ -39,7 +39,7 @@ fn validate(data: &[u8], max_bytes: usize) -> Result<()> {
             "the file does not look like a text script",
         ));
     }
-    Ok(())
+    crate::paste_envelope::check_notice(data)
 }
 
 fn warning(info: &mut Value, message: impl Into<String>) {
@@ -197,6 +197,16 @@ pub fn detect(data: &[u8], max_bytes: usize) -> Result<Value> {
         json!({"kind":kind,"confidence":confidence,"label":label,"banner":banner,"detail":messages::scrub(&detail),"supported":supported})
     }
     if let Err(error) = validate(data, max_bytes) {
+        if error.code == "message_only" {
+            return Ok(answer(
+                "message_only",
+                1.0,
+                "message-only Lua file".into(),
+                None,
+                error.message,
+                false,
+            ));
+        }
         let label = match error.code.as_str() {
             "empty" => "empty file",
             "too_big" => "file too large",
@@ -216,6 +226,16 @@ pub fn detect(data: &[u8], max_bytes: usize) -> Result<Value> {
         ));
     }
     let normalized = astutil::normalize_source(data);
+    if crate::stateful_image::matches_source(&normalized) {
+        return Ok(answer(
+            "bacon_guard",
+            1.0,
+            "Bacon Guard stateful/compact image".into(),
+            None,
+            "pinned decoder for the captured LuoBu image".into(),
+            true,
+        ));
+    }
     let text = astutil::latin1(&normalized);
     if let Some(found) = moonveil::detect(&text) {
         return Ok(answer("moonveil", 1.0,
@@ -231,7 +251,19 @@ pub fn detect(data: &[u8], max_bytes: usize) -> Result<Value> {
             value["build"].as_str().unwrap_or("?")
         )
     });
-    let result = loader::analyze(&normalized).and_then(|layout| layout_permutations(&layout));
+    let result = loader::analyze(&normalized).and_then(|layout| {
+        let mut remarks = layout_permutations(&layout)?;
+        if layout["static_only"] == true {
+            if !static_image::matches_source(&normalized) {
+                return Err(Error::new(
+                    "unsupported",
+                    "no pinned static decoder for this factory-cached image",
+                ));
+            }
+            remarks.push("static helper excerpts and a coverage index only".to_owned());
+        }
+        Ok(remarks)
+    });
     match result {
         Ok(remarks) => {
             let mut details = vec!["the VM layout of the loader was recognized".to_string()];
@@ -293,7 +325,20 @@ fn trace_options(options: &Options, lines_of: &str) -> Value {
 fn sandbox(data: &[u8], options: &Options, progress: Progress<'_>) -> Result<Output> {
     let start = Instant::now();
     let normalized = astutil::normalize_source(data);
-    if static_image::matches_source(&normalized) {
+    let static_only = if static_image::matches_source(&normalized)
+        || crate::stateful_image::matches_source(&normalized)
+    {
+        true
+    } else {
+        // A broken or missing parser must not turn a static-only request into a trace.
+        let root = astutil::parse_ast(&normalized)?;
+        match loader::analyze_parsed(&normalized, &root) {
+            Ok(layout) => layout["static_only"] == true,
+            Err(error) if error.code == "unsupported" => false,
+            Err(error) => return Err(error),
+        }
+    };
+    if static_only {
         return Err(Error::new(
             "static_only",
             "this image supports static decompilation only",
@@ -414,6 +459,17 @@ fn coverage(image: &Value, layout: &Value, mapping: &Value) -> Result<()> {
 }
 
 fn add_fidelity(info: &mut Value, program: &Value, report: &Value, listing: &str) -> bool {
+    if program["protos"]
+        .as_object()
+        .is_some_and(|protos| protos.values().any(|p| p["native"] == true))
+    {
+        info["verification"]["raw_bytecode"] = json!("unavailable");
+        warning(
+            info,
+            "native bodies have no VM records for whole-program fidelity comparison",
+        );
+        return false;
+    }
     let scoped =
         report.get("semantic_equivalent").is_some() || report.get("semantic_unresolved").is_some();
     let replay = if scoped {
@@ -615,53 +671,123 @@ pub fn run(data: &[u8], options: &Options, progress: Progress<'_>) -> Result<Out
         info["banner"] = value;
     }
     let mut timings = Map::new();
-    let step = stage(progress, "analyse");
-    let layout = loader::analyze(&source)?;
-    for remark in layout_permutations(&layout)? {
-        warning(&mut info, remark);
-    }
-    timings.insert("analyse".into(), seconds(step));
-
-    let step = stage(progress, "unpack");
-    let is_static = static_image::matches_source(&source);
-    let image = if is_static {
-        let value = static_image::decode(&layout)?;
-        info["unpacking"] = json!("static");
-        use sha2::{Digest, Sha256};
-        info["source_sha256"] = json!(format!("{:x}", Sha256::digest(&source)));
-        value
+    let (program, is_static) = if crate::stateful_image::matches_source(&source) {
+        let step = stage(progress, "unpack");
+        let (program, evidence) = crate::stateful_image::decode(&source, options)?;
+        info["unpacking"] = json!("bounded data readers");
+        info["source_sha256"] = json!(crate::stateful_image::SOURCE_HASH);
+        info["protos"] = json!(25);
+        info["records"] = json!(
+            evidence["regular_records"].as_u64().unwrap_or(0)
+                + evidence["compact_instructions"].as_u64().unwrap_or(0)
+        );
+        info["stateful"] = evidence;
+        timings.insert("unpack".into(), seconds(step));
+        (program, true)
     } else {
-        let script = patch::build_dump_script(&layout)?;
-        let output = crate::sandbox::run_luau(
-            &script,
-            Duration::from_secs(options.sandbox_timeout),
-            options.sandbox_mem_mb,
-            128,
+        let step = stage(progress, "analyse");
+        let layout = loader::analyze(&source)?;
+        for remark in layout_permutations(&layout)? {
+            warning(&mut info, remark);
+        }
+        timings.insert("analyse".into(), seconds(step));
+
+        let step = stage(progress, "unpack");
+        let is_static = static_image::matches_source(&source);
+        let image = if is_static {
+            let value = static_image::decode(&layout)?;
+            info["unpacking"] = json!("static");
+            use sha2::{Digest, Sha256};
+            info["source_sha256"] = json!(format!("{:x}", Sha256::digest(&source)));
+            value
+        } else {
+            let script = patch::build_dump_script(&layout)?;
+            let output = crate::sandbox::run_luau(
+                &script,
+                Duration::from_secs(options.sandbox_timeout),
+                options.sandbox_mem_mb,
+                128,
+            )?;
+            dump::parse_dump(&astutil::latin1(&output))?
+        };
+        timings.insert("unpack".into(), seconds(step));
+        if image["partial"].is_object() {
+            let step = stage(progress, "decompile");
+            let (text, index) = static_image::excerpts(&image, &layout, options)?;
+            info["protos"] = index["prototype_count"].clone();
+            info["records"] = index["instruction_records"].clone();
+            info["partial"] = index;
+            info["lines"] = json!(text.lines().count());
+            info["syntax_ok"] = json!(options.verify);
+            info["verification"] = json!({"raw_syntax":"not run", "raw_bytecode":"incomplete", "raw_applies_to_delivery":false,
+            "delivered_syntax":if options.verify {"passed"} else {"not run"}, "fake_trace":if options.trace {"unavailable"} else {"not run"}});
+            if options.trace {
+                warning(
+                    &mut info,
+                    "the factory-cached image was read as data; no trace was run",
+                );
+            }
+            if options.annotate {
+                warning(
+                    &mut info,
+                    "the isolated excerpts are delivered without annotation markers",
+                );
+            }
+            timings.insert("decompile".into(), seconds(step));
+            timings.insert("total".into(), seconds(start));
+            info["timings"] = Value::Object(timings);
+            return Ok(Output {
+                text: Some(text),
+                info,
+                trace: None,
+                raw: None,
+            });
+        }
+        let prototypes = image["protos"]
+            .as_object()
+            .ok_or_else(|| Error::new("decode", "image has no prototypes"))?;
+        info["protos"] = json!(prototypes.len());
+        info["records"] = json!(prototypes
+            .values()
+            .map(|value| value["recs"].as_object().map_or(0, Map::len))
+            .sum::<usize>());
+        if layout["stateful_records"] == true {
+            info["unlinked_records"] = json!(prototypes
+                .values()
+                .map(|p| p["unlinked"].as_object().map_or(0, Map::len))
+                .sum::<usize>());
+            info["record_coverage"] = json!(
+                "decoded graph from prototype entries; unlinked descriptors retained separately"
+            );
+        }
+
+        let step = stage(progress, "classify");
+        let mapping = classify::classify(
+            &layout,
+            &image,
+            Duration::from_secs(options.classify_timeout),
         )?;
-        dump::parse_dump(&astutil::latin1(&output))?
+        coverage(&image, &layout, &mapping)?;
+        info["handlers"] = json!({"simple":mapping["simple"].as_object().map_or(0,Map::len),"hot":mapping["hot"].as_object().map_or(0,Map::len),"ctrl":mapping["ctrl"].as_object().map_or(0,Map::len),"ded":mapping["ded"].as_object().map_or(0,Map::len)});
+        timings.insert("classify".into(), seconds(step));
+
+        let mut program = decode::decode_program(&image, &mapping, &layout)?;
+        crate::native::attach(&mut program, &layout)?;
+        if let Some(count) = program.get("native_count") {
+            info["native_functions"] = count.clone();
+        }
+        if let Some(count) = program.get("packed_count") {
+            info["packed_functions"] = count.clone();
+            info["packed_instructions"] = json!(program["protos"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|p| p["packed"].as_array().map_or(0, Vec::len))
+                .sum::<usize>());
+        }
+        (program, is_static || layout["cached_frame"] == true)
     };
-    timings.insert("unpack".into(), seconds(step));
-    let prototypes = image["protos"]
-        .as_object()
-        .ok_or_else(|| Error::new("decode", "image has no prototypes"))?;
-    info["protos"] = json!(prototypes.len());
-    info["records"] = json!(prototypes
-        .values()
-        .map(|value| value["recs"].as_object().map_or(0, Map::len))
-        .sum::<usize>());
-
-    let step = stage(progress, "classify");
-    let mapping = classify::classify(
-        &layout,
-        &image,
-        Duration::from_secs(options.classify_timeout),
-    )?;
-    coverage(&image, &layout, &mapping)?;
-    info["handlers"] = json!({"simple":mapping["simple"].as_object().map_or(0,Map::len),"hot":mapping["hot"].as_object().map_or(0,Map::len),"ctrl":mapping["ctrl"].as_object().map_or(0,Map::len),"ded":mapping["ded"].as_object().map_or(0,Map::len)});
-    timings.insert("classify".into(), seconds(step));
-
     let step = stage(progress, "decompile");
-    let program = decode::decode_program(&image, &mapping, &layout)?;
     let rendered = render::render(&program, options.names.as_ref(), options.annotate)?;
     let mut text = rendered["text"]
         .as_str()
@@ -705,7 +831,13 @@ pub fn run(data: &[u8], options: &Options, progress: Progress<'_>) -> Result<Out
         match checked["ok"].as_bool() {
             Some(true) => {
                 info["syntax_ok"] = json!(true);
-                if let Some(bytecode) = checked["bytecode"].as_str() {
+                if program["native_count"].as_u64().unwrap_or(0) > 0 {
+                    info["verification"]["raw_bytecode"] = json!("unavailable");
+                    warning(
+                        &mut info,
+                        "native bodies have no VM records for whole-program fidelity comparison",
+                    );
+                } else if let Some(bytecode) = checked["bytecode"].as_str() {
                     match fidelity::compare_for_source(&program, bytecode, &source) {
                         Ok(report) => {
                             add_fidelity(&mut info, &program, &report, bytecode);
@@ -1069,6 +1201,16 @@ mod tests {
             assert!(!add_fidelity(&mut info, &program, &report, ""));
             assert_eq!(info["verification"]["raw_bytecode"], "incomplete");
         }
+    }
+
+    #[test]
+    fn native_bodies_cannot_pass_vm_record_fidelity() {
+        let program = json!({"protos":{"0":{"native":true}}});
+        let report = json!({"functions_orig":1,"functions_new":1,"identical":1,"reordered":0,"cosmetic":[],"differing":[],"match":{"0":0}});
+        let mut info = delivery_info("incomplete");
+        assert!(!add_fidelity(&mut info, &program, &report, ""));
+        assert_eq!(info["verification"]["raw_bytecode"], "unavailable");
+        assert!(info.get("fidelity").is_none());
     }
 
     #[test]

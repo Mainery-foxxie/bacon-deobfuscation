@@ -499,6 +499,11 @@ impl Inline<'_> {
             | Expr::Var(_)
             | Expr::Upv(_)
             | Expr::Func { .. } => x.clone(),
+            Expr::Global(_) => {
+                self.reads = true;
+                self.eff = true;
+                x.clone()
+            }
             Expr::Call { func, args, method } => {
                 let func = self.visit(func, false, cond, false);
                 let args = args
@@ -1081,9 +1086,106 @@ pub fn hoist_decls(mut body: Body) -> Result<Body> {
     }
     Err(err("hoist: declaration repair limit exceeded"))
 }
+fn same_branch(
+    left: &[Stmt],
+    right: &[Stmt],
+    ctx: &Context,
+    uses: &BTreeMap<WebId, usize>,
+) -> bool {
+    let left_uses = count_uses(left);
+    let right_uses = count_uses(right);
+    fn compare(
+        left: &[Stmt],
+        right: &[Stmt],
+        map: &BTreeMap<WebId, WebId>,
+        bind: &impl Fn(WebId, WebId) -> bool,
+    ) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut map = map.clone();
+        for (a, b) in left.iter().zip(right) {
+            let b = map_statement(b.clone(), &mut |x| match x.as_ref() {
+                Expr::Var(w) => map.get(w).copied().map(var),
+                _ => None,
+            });
+            if *a == b {
+                continue;
+            }
+            match (a, &b) {
+                (Stmt::Local(x, value), Stmt::Local(y, other))
+                    if value == other && bind(*x, *y) =>
+                {
+                    if map.values().any(|w| w == x) || map.insert(*y, *x).is_some() {
+                        return false;
+                    }
+                }
+                (Stmt::If(c, y, n), Stmt::If(d, v, w)) if c == d => {
+                    if !compare(y, v, &map, bind) || !compare(n, w, &map, bind) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+    compare(left, right, &BTreeMap::new(), &|a, b| {
+        !ctx.webs[a].captured
+            && !ctx.webs[b].captured
+            && left_uses.get(&a) == uses.get(&a)
+            && right_uses.get(&b) == uses.get(&b)
+    })
+}
+
+fn merge_boolean_join(body: Body, ctx: &Context, uses: &BTreeMap<WebId, usize>) -> Body {
+    let body = recurse(body, |b| merge_boolean_join(b, ctx, uses));
+    let mut result = Vec::new();
+    for statement in body {
+        let merged = (|| {
+            let Stmt::If(condition, yes, no) = &statement else {
+                return None;
+            };
+            if yes.len() != 2 || no.is_empty() {
+                return None;
+            }
+            let w = target(&yes[0])?;
+            let initial = value(&yes[0])?;
+            let Stmt::If(guard, common, otherwise) = &yes[1] else {
+                return None;
+            };
+            if ctx.webs[w].captured
+                || matches!(yes[0], Stmt::Local(..))
+                || !otherwise.is_empty()
+                || !matches!(guard.as_ref(), Expr::Var(index) if *index == w)
+                || !same_branch(common, no, ctx, uses)
+                || target(&no[0]) != Some(w)
+                || matches!(no[0], Stmt::Local(..))
+                || refs(condition, w)
+                || refs(&initial, w)
+                || refs(&value(&no[0])?, w)
+            {
+                return None;
+            }
+            Some(vec![
+                Stmt::Assign(var(w), bin("or", not(condition.clone()), initial)),
+                Stmt::If(var(w), common.clone(), vec![]),
+            ])
+        })();
+        if let Some(mut statements) = merged {
+            result.append(&mut statements);
+        } else {
+            result.push(statement);
+        }
+    }
+    result
+}
+
 pub fn post_passes(mut body: Body, ctx: &mut Context, owner: Option<usize>) -> Result<Body> {
     for _ in 0..6 {
         let before = body.clone();
+        let uses = count_uses(&body);
+        body = merge_boolean_join(body, ctx, &uses);
         body = fold_values(body);
         body = fold_lists(body, ctx);
         body = fold_tables(body, ctx);

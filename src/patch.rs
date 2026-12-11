@@ -1,6 +1,6 @@
 //! Insert dump hooks at AST byte spans without rewriting source or identifiers.
 use crate::{
-    astutil::{lkey, unlatin1, unparen, Src},
+    astutil::{lkey, unlatin1, unparen, walk, Src},
     error::{Error, Result},
     loader::{array, const_num, loc_of, ty},
 };
@@ -75,6 +75,12 @@ pub fn tail_replacement(loader: &Value) -> Result<(Value, String)> {
     Err(err("loader runner not recognised"))
 }
 pub fn build_dump_script(loader: &Value) -> Result<Vec<u8>> {
+    if loader["cached_frame"] == true {
+        return cached_dump_script(loader);
+    }
+    if loader["static_only"] == true {
+        return Err(err("factory-cached readers require a static image profile"));
+    }
     let text = loader["text"]
         .as_str()
         .ok_or_else(|| err("loader text missing"))?;
@@ -145,6 +151,12 @@ pub fn build_dump_script(loader: &Value) -> Result<Vec<u8>> {
         }
         out.splice(at..at, unlatin1(&text)?);
     }
+    let mut result = dump_header(loader)?;
+    result.extend(out);
+    Ok(result)
+}
+
+fn dump_header(loader: &Value) -> Result<Vec<u8>> {
     let perms = loader["perm"]
         .as_object()
         .ok_or_else(|| err("dispatch permutations missing"))?;
@@ -197,6 +209,12 @@ pub fn build_dump_script(loader: &Value) -> Result<Vec<u8>> {
             "record_reader",
             "constant_reader",
         ] {
+            if loader["cached_frame"] == true && matches!(key, "aot_handler" | "record_reader") {
+                continue;
+            }
+            if loader["stateful_records"] == true && key == "dispatch_format" {
+                continue;
+            }
             let n = loader["numeric_fields"][key]
                 .as_i64()
                 .ok_or_else(|| err(format!("numeric dump fields missing: {key}")))?;
@@ -229,9 +247,166 @@ pub fn build_dump_script(loader: &Value) -> Result<Vec<u8>> {
             }
         }
         fields.push(format!("masks={{{}}}", masks.join(",")));
+        if loader["stateful_records"] == true {
+            let state = loader["numeric_fields"]["entry_state"]
+                .as_i64()
+                .ok_or_else(|| err("stateful entry state missing"))?;
+            let junk = loader["junk_op"]
+                .as_i64()
+                .ok_or_else(|| err("stateful junk operation missing"))?;
+            fields.push(format!("entry_state={state},junk_op={junk}"));
+        }
         head.push_str(&format!("__RL.NUMERIC={{{}}}\n", fields.join(",")));
     }
-    let mut result = unlatin1(&head)?;
+    unlatin1(&head)
+}
+
+fn cached_dump_script(loader: &Value) -> Result<Vec<u8>> {
+    let source = Src::new(
+        loader["text"]
+            .as_str()
+            .ok_or_else(|| err("loader text missing"))?,
+    )?;
+    let name = |role: &str| -> Result<&str> {
+        loader["role_local"][role]["name"]
+            .as_str()
+            .ok_or_else(|| err(format!("missing {role}")))
+    };
+    let mut aliases = String::new();
+    let mut edits = Vec::new();
+    // Hardware checks contribute key constants; model their successful values only in the reader copy.
+    let mut probe_results = std::collections::BTreeSet::new();
+    let module = array(&loader["MOD"]["body"]["body"]);
+    let init_start = source.span(&loader["reader_init"])?.0;
+    for statement in module {
+        if source.span(statement)?.0 >= init_start {
+            break;
+        }
+        let nodes = walk(statement);
+        if !nodes.iter().any(|(n, _)| {
+            ty(n) == "AstExprGlobal"
+                && matches!(
+                    n["global"].as_str(),
+                    Some(
+                        "UDim"
+                            | "UDim2"
+                            | "Vector2"
+                            | "Vector3"
+                            | "CFrame"
+                            | "Color3"
+                            | "ColorSequence"
+                            | "NumberRange"
+                            | "BrickColor"
+                            | "Ray"
+                            | "TweenInfo"
+                    )
+                )
+        }) {
+            continue;
+        }
+        for (n, _) in nodes {
+            let value = unparen(array(&n["values"]).first().unwrap_or(&Value::Null));
+            if ty(n) == "AstStatLocal"
+                && array(&n["vars"]).len() == 2
+                && ty(value) == "AstExprCall"
+                && unparen(&value["func"])["global"] == "pcall"
+            {
+                probe_results.extend(array(&n["vars"]).iter().map(|v| lkey(v).to_owned()));
+            }
+        }
+    }
+    let pure = |value: &Value| {
+        walk(value).iter().all(|(n, _)| match ty(n) {
+            "AstExprConstantNumber" | "AstExprGroup" => true,
+            "AstExprBinary" => matches!(n["op"].as_str(), Some("Add" | "Sub" | "Mul" | "Mod")),
+            "AstExprCall" => {
+                let f = unparen(&n["func"]);
+                ty(f) == "AstExprIndexName" && unparen(&f["expr"])["global"] == "bit32"
+            }
+            "AstExprIndexName" => unparen(&n["expr"])["global"] == "bit32",
+            "AstExprGlobal" => n["global"] == "bit32",
+            _ => false,
+        })
+    };
+    for (n, _) in walk(&loader["MOD"]) {
+        if ty(n) != "AstExprIfElse"
+            || source.span(n)?.0 >= init_start
+            || !pure(&n["trueExpr"])
+            || !pure(&n["falseExpr"])
+        {
+            continue;
+        }
+        let locals = walk(&n["condition"])
+            .into_iter()
+            .filter_map(|(v, _)| loc_of(v).map(|v| lkey(v).to_owned()))
+            .collect::<Vec<_>>();
+        if !locals.is_empty() && locals.iter().all(|l| probe_results.contains(l)) {
+            let (a, b) = source.span(n)?;
+            edits.push((a, b, format!("({})", source.slice(&n["trueExpr"])?)));
+        }
+    }
+    for role in ROLE_ALIASES.into_iter().filter(|r| *r != "MK").chain([
+        "READERINIT",
+        "READERCACHE",
+        "PROTOMAP",
+        "PROTOINIT",
+    ]) {
+        let local = &loader["role_local"][role];
+        let declaration = &loader["local_decl"][lkey(local)][0];
+        let alias = match role {
+            "PROTOMAP" => "PROTO_MAP",
+            "PROTOINIT" => "PROTO_INIT",
+            "READERINIT" => "READER_INIT",
+            "READERCACHE" => "READER_CACHE",
+            other => other,
+        };
+        let at = source.span(declaration)?.1;
+        edits.push((at, at, format!(" __RL.{alias}={};", name(role)?)));
+    }
+    let main_start = source.span(&loader["main_stmt"])?.0;
+    for statement in module {
+        if source.span(statement)?.0 >= main_start {
+            break;
+        }
+        if ty(statement) != "AstStatLocal" {
+            continue;
+        }
+        let mut readers = String::new();
+        for local in array(&statement["vars"]) {
+            let key = crate::decomp::lua_str(lkey(local).as_bytes());
+            let name = local["name"]
+                .as_str()
+                .ok_or_else(|| err("scalar binding name missing"))?;
+            readers.push_str(&format!(
+                " __RL.SCALARS[{key}]=function() return {name} end;"
+            ));
+        }
+        let at = source.span(statement)?.1;
+        edits.push((at, at, readers));
+    }
+    aliases.push_str(&format!(
+        " __RL.PROTOS={};__RL.MAINIDX={};return nil;",
+        name("PROTOS")?,
+        name("MAINIDX")?
+    ));
+    let main_end = source.span(&loader["main_stmt"])?.1;
+    let module_end = source.span(&loader["MOD"]["body"])?.1;
+    edits.push((main_end, module_end, aliases));
+    let (last, new) = tail_replacement(loader)?;
+    let (a, b) = source.span(&last)?;
+    edits.push((a, b, new));
+    let mut out = source.bytes.clone();
+    edits.sort_by_key(|(a, _, _)| std::cmp::Reverse(*a));
+    let mut boundary = out.len();
+    for (a, b, value) in edits {
+        if a > b || b > boundary {
+            return Err(err("overlapping cached reader edits"));
+        }
+        out.splice(a..b, unlatin1(&value)?);
+        boundary = a;
+    }
+    let mut result = dump_header(loader)?;
+    result.extend(b"\nlocal require=nil;local loadstring=nil;\n");
     result.extend(out);
     Ok(result)
 }

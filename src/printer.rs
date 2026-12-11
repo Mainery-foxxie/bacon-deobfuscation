@@ -232,6 +232,18 @@ impl Printer {
             name
         }
     }
+
+    fn discard_name(&self, sc: &Rc<Scope>) -> String {
+        if !self.reserved.contains("_") {
+            return "_".into();
+        }
+        let mut name = "_unused".to_owned();
+        while self.reserved.contains(&name) || sc.visible(&name) {
+            name.push('_');
+        }
+        sc.used.borrow_mut().insert(name.clone());
+        name
+    }
     fn key_str(&self, k: &str) -> String {
         if identifier(k) {
             format!(".{k}")
@@ -288,6 +300,13 @@ impl Printer {
             }
             Expr::Bool(v) => v.to_string(),
             Expr::Nil => "nil".into(),
+            Expr::Global(name) => {
+                if identifier(name) {
+                    name.clone()
+                } else {
+                    format!("getfenv()[{}]", lua_str(&latin_bytes(name)))
+                }
+            }
             Expr::Imp(path) => {
                 let mut s = path.first().ok_or_else(|| err("empty import"))?.clone();
                 for k in &path[1..] {
@@ -481,10 +500,22 @@ impl Printer {
         ind: &str,
         hints: Option<Vec<&str>>,
     ) -> Result<String> {
+        if let Expr::Func { pid, caps } = x.as_ref() {
+            if self.gen.ctx.protos.get(pid).is_some_and(|p| p.native) {
+                let captures = caps.iter().enumerate().map(|(index, web)| {
+                    let name = self.name_of(*web, sc);
+                    format!("[{index}] = __bg_native_ref(function() return {name} end, function(__newValue) {name} = __newValue end)")
+                }).collect::<Vec<_>>();
+                return Ok(format!(
+                    "__bg_native_factory({pid}, {{{}}})",
+                    captures.join(", ")
+                ));
+            }
+        }
         let child = self.child(x)?;
         self.render_fn(&child, sc, ind, hints, "function")
     }
-    fn render_fn(
+    pub(crate) fn render_fn(
         &mut self,
         f: &Function,
         sc: &Rc<Scope>,
@@ -660,7 +691,10 @@ impl Printer {
         Ok(None)
     }
     fn assign_hint_expr(&mut self, w: WebId, x: &E) -> Result<Option<Hint>> {
-        if let Expr::Func { caps, .. } = x.as_ref() {
+        if let Expr::Func { pid, caps } = x.as_ref() {
+            if self.gen.ctx.protos.get(pid).is_some_and(|p| p.native) {
+                return Ok(None);
+            }
             if caps.contains(&w) {
                 let child = self.child(x)?;
                 return self.assign_hint(w, &child.body);
@@ -693,7 +727,13 @@ impl Printer {
                     vec![format!("{ind}local {name}")]
                 } else {
                     let x = x.as_ref().unwrap();
-                    if matches!(x.as_ref(), Expr::Func { .. }) {
+                    if matches!(x.as_ref(), Expr::Func { pid, .. } if self.gen.ctx.protos.get(pid).is_some_and(|p| p.native))
+                    {
+                        vec![
+                            format!("{ind}local {name}"),
+                            format!("{ind}{name} = {}", self.rhs(x, sc, ind)?),
+                        ]
+                    } else if matches!(x.as_ref(), Expr::Func { .. }) {
                         let child = self.child(x)?;
                         vec![format!(
                             "{ind}{}",
@@ -788,7 +828,7 @@ impl Printer {
                     names.push(if let Some(w) = w {
                         self.dn(*w, sc)
                     } else {
-                        "_".into()
+                        self.discard_name(sc)
                     });
                 }
                 vec![format!(
@@ -802,7 +842,7 @@ impl Printer {
                 let mut names = vec![];
                 for (i, &w) in ws.iter().enumerate() {
                     if self.gen.ctx.webs[w].uses.is_empty() {
-                        names.push("_".into());
+                        names.push(self.discard_name(&inner));
                     } else {
                         if self.gen.ctx.webs[w].hint.is_none() {
                             self.gen.ctx.webs[w].hint = self.forin_hint(xs, i);

@@ -19,10 +19,106 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
     assert!(
         args.len() >= 4,
-        "recover_baconboss <unpack|probe|recover|verify|compare-saved|partial> <input> <artifacts>"
+        "recover_baconboss <unpack|probe|recover|verify|compare-saved|partial|stateful|render-ir> <input> <artifacts>"
     );
     let artifacts = PathBuf::from(&args[3]);
     fs::create_dir_all(&artifacts)?;
+    if args[1] == "render-ir" {
+        let source = astutil::normalize_source(&fs::read(&args[2])?);
+        let mut program: Value =
+            serde_json::from_slice(&fs::read(artifacts.join("program.json"))?)?;
+        if program["protos"].as_object().is_some_and(|p| {
+            p.values()
+                .any(|p| p["decoded"].as_object().is_some_and(|d| d.is_empty()))
+        }) {
+            let layout = loader::analyze(&source)?;
+            let image: Value = serde_json::from_slice(&fs::read(artifacts.join("image.json"))?)?;
+            bgdeobf::packed::attach(&mut program, &layout, &image["scalars"])?;
+            bgdeobf::native::attach(&mut program, &layout)?;
+            fs::write(
+                artifacts.join(if program["packed_count"].as_u64().unwrap_or(0) > 0 {
+                    "program-lifted.json"
+                } else {
+                    "program-native.json"
+                }),
+                serde_json::to_vec(&program)?,
+            )?;
+        }
+        let rendered = render::render(&program, None, false)?;
+        let text = rendered["text"]
+            .as_str()
+            .ok_or("missing recovered source")?;
+        fs::write(artifacts.join("recovered.lua"), text)?;
+        let compiled = engine::compile_check(text)?;
+        fs::write(
+            artifacts.join("compile.json"),
+            serde_json::to_vec(&compiled)?,
+        )?;
+        assert_eq!(compiled["ok"], true, "{}", compiled["message"]);
+        if program["native_count"].as_u64().unwrap_or(0) > 0 {
+            fs::write(
+                artifacts.join("native-evidence.json"),
+                serde_json::to_vec_pretty(
+                    &json!({"native_functions":program["native_count"],"syntax":"passed","record_comparison":"unavailable for native implementations","application_executed":false}),
+                )?,
+            )?;
+            eprintln!("native implementations preserved; compilation passed; whole-program equivalence unverified");
+            return Ok(());
+        }
+        let report = fidelity::compare_for_source(
+            &program,
+            compiled["bytecode"].as_str().unwrap(),
+            &source,
+        )?;
+        fs::write(
+            artifacts.join("fidelity.json"),
+            serde_json::to_vec_pretty(&report)?,
+        )?;
+        eprintln!(
+            "{}",
+            json!({"functions":report["functions_orig"],"new":report["functions_new"],"identical":report["identical"],"reordered":report["reordered"],"differing":report["differing"]})
+        );
+        return Ok(());
+    }
+    if args[1] == "stateful" {
+        let source = astutil::normalize_source(&fs::read(&args[2])?);
+        let script = bgdeobf::stateful_image::dump_script(&source)?;
+        fs::write(artifacts.join("decoder.lua"), &script)?;
+        let bytes = sandbox::run_luau(&script, Duration::from_secs(30), 512, 16)?;
+        fs::write(artifacts.join("dump.txt"), &bytes)?;
+        let (program, evidence) = bgdeobf::stateful_image::parse_dump(&astutil::latin1(&bytes))?;
+        fs::write(
+            artifacts.join("program.json"),
+            serde_json::to_vec(&program)?,
+        )?;
+        fs::write(
+            artifacts.join("coverage.json"),
+            serde_json::to_vec_pretty(&evidence)?,
+        )?;
+        let rendered = render::render(&program, None, false)?;
+        let text = rendered["text"].as_str().ok_or("missing source")?;
+        fs::write(artifacts.join("recovered.lua"), text)?;
+        let compiled = engine::compile_check(text)?;
+        fs::write(
+            artifacts.join("raw-compile.json"),
+            serde_json::to_vec(&compiled)?,
+        )?;
+        assert_eq!(compiled["ok"], true, "{}", compiled["message"]);
+        let report = fidelity::compare_for_source(
+            &program,
+            compiled["bytecode"].as_str().unwrap(),
+            &source,
+        )?;
+        fs::write(
+            artifacts.join("fidelity.json"),
+            serde_json::to_vec_pretty(&report)?,
+        )?;
+        eprintln!(
+            "{}",
+            json!({"functions":report["functions_orig"],"new":report["functions_new"],"identical":report["identical"],"reordered":report["reordered"],"differing":report["differing"]})
+        );
+        return Ok(());
+    }
     if args[1] == "compare-saved" {
         let source = astutil::normalize_source(&fs::read(&args[2])?);
         let program = serde_json::from_slice(&fs::read(artifacts.join("program.json"))?)?;
@@ -135,7 +231,8 @@ fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
                 serde_json::to_vec_pretty(&mapping)?,
             )?;
             eprintln!("classification saved; unknowns: {}", mapping["unknown"]);
-            let program = decode::decode_program(&image, &mapping, &layout)?;
+            let mut program = decode::decode_program(&image, &mapping, &layout)?;
+            bgdeobf::native::attach(&mut program, &layout)?;
             fs::write(
                 artifacts.join("program.json"),
                 serde_json::to_vec(&program)?,
@@ -154,6 +251,16 @@ fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
             serde_json::to_vec(&compiled)?,
         )?;
         assert_eq!(compiled["ok"], true, "raw syntax: {}", compiled["message"]);
+        if program["native_count"].as_u64().unwrap_or(0) > 0 {
+            fs::write(
+                artifacts.join("native-evidence.json"),
+                serde_json::to_vec_pretty(
+                    &json!({"native_functions":program["native_count"],"syntax":"passed","record_comparison":"unavailable for native implementations","application_executed":false}),
+                )?,
+            )?;
+            eprintln!("native implementations preserved; compilation passed; whole-program equivalence unverified");
+            return Ok(());
+        }
         let report = fidelity::compare_for_source(
             &program,
             compiled["bytecode"]
