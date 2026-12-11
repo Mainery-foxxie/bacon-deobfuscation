@@ -1,6 +1,5 @@
 /target/
 /results/
-/.superpowers/
 /.env
 /.env.*
 !/.env.example
