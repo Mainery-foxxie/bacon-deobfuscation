@@ -10,6 +10,7 @@ use crate::{
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
     time::{Duration, Instant},
 };
 mod operands;
@@ -293,6 +294,7 @@ pub struct Classifier {
     nil_locs: Vec<String>,
     env_table: V,
     error_helpers: BTreeMap<String, Value>,
+    trial_functions: BTreeMap<String, Rc<Value>>,
 }
 impl Classifier {
     pub fn new(loader: &Value, domains: Domains, deadline: Option<Instant>) -> Self {
@@ -385,6 +387,27 @@ impl Classifier {
                 .then(|| (key.clone(), f.clone()))
             })
             .collect();
+        // Share immutable syntax while binding fresh closure cells for every trial.
+        let mut trial_functions = BTreeMap::new();
+        for (table_index, item) in array(&loader["simple_table_items"]).iter().enumerate() {
+            for (item_index, item) in array(&item[1]).iter().enumerate() {
+                let expr = unparen(&item[1]);
+                let function = if ty(expr) == "AstExprLocal" {
+                    &loader["funcs"][location(&expr["local"])]
+                } else {
+                    expr
+                };
+                if ty(function) == "AstExprFunction" {
+                    trial_functions.insert(
+                        format!("table:{table_index}:{item_index}"),
+                        Rc::new(function.clone()),
+                    );
+                }
+            }
+        }
+        for key in ["simple_fn", "ctrl_fn"] {
+            trial_functions.insert(key.into(), Rc::new(loader[key].clone()));
+        }
         Self {
             loader: loader.clone(),
             interp,
@@ -397,6 +420,7 @@ impl Classifier {
             nil_locs,
             env_table: refspec::opaque("ENV", &[]),
             error_helpers,
+            trial_functions,
         }
     }
     fn check_time(&self) -> Result<()> {
@@ -511,28 +535,24 @@ impl Classifier {
                 V::function(function.clone(), env.cells.clone()),
             );
         }
-        for item in array(&self.loader["simple_table_items"]) {
+        for (table_index, item) in array(&self.loader["simple_table_items"]).iter().enumerate() {
             let local = &item[0];
             let items = array(&item[1]);
             if items.is_empty() {
                 continue;
             }
             let tab = V::table();
-            for item in items {
+            for (item_index, item) in items.iter().enumerate() {
                 let expr = unparen(&item[1]);
                 let value = match ty(expr) {
                     "AstExprConstantNumber" | "AstExprConstantBool" | "AstExprConstantString" => {
                         self.interp.eval(expr, &mut env)?
                     }
-                    "AstExprFunction" => V::function(expr.clone(), env.cells.clone()),
-                    "AstExprLocal" => {
-                        let f = &self.loader["funcs"][location(&expr["local"])];
-                        if f.is_object() {
-                            V::function(f.clone(), env.cells.clone())
-                        } else {
-                            V::Nil
-                        }
-                    }
+                    "AstExprFunction" | "AstExprLocal" => self
+                        .trial_functions
+                        .get(&format!("table:{table_index}:{item_index}"))
+                        .map(|f| V::function(f.clone(), env.cells.clone()))
+                        .unwrap_or(V::Nil),
                     _ => V::Nil,
                 };
                 if !value.is_nil() {
@@ -597,19 +617,19 @@ impl Classifier {
                     })
                     .collect();
                 self.interp.call(
-                    V::function(self.loader["simple_fn"].clone(), env.cells),
+                    V::function(self.trial_functions["simple_fn"].clone(), env.cells),
                     args,
                 )?;
             }
             Runner::Simple(op) => {
                 let roles = &self.loader["call_roles"]["SIMPLE"];
                 let args = self.args_for(roles, st, Some(*op));
-                let f = V::function(self.loader["simple_fn"].clone(), env.cells);
+                let f = V::function(self.trial_functions["simple_fn"].clone(), env.cells);
                 self.interp.call(f, args)?;
             }
             Runner::Ctrl(op) => {
                 let args = self.args_for(&self.loader["call_roles"]["CTRL"], st, Some(*op));
-                let f = V::function(self.loader["ctrl_fn"].clone(), env.cells);
+                let f = V::function(self.trial_functions["ctrl_fn"].clone(), env.cells);
                 let res = self.interp.call(f, args)?;
                 if let Some(v) = res.first() {
                     st.nxt = v.clone();
@@ -955,6 +975,24 @@ impl Classifier {
             }) {
                 continue;
             }
+            let child = if ty(child) == "AstExprIndexExpr"
+                && resolve(&child["expr"]).is_some_and(|n| has_role(n, "PROTOS"))
+            {
+                let mapped = unparen(&child["index"]);
+                if ty(mapped) != "AstExprCall"
+                    || mapped["self"] == true
+                    || array(&mapped["args"]).len() != 1
+                    || !resolve(&mapped["func"]).is_some_and(|n| has_role(n, "PROTOMAP"))
+                {
+                    continue;
+                }
+                let Some(source) = resolve(&mapped["args"][0]) else {
+                    continue;
+                };
+                source
+            } else {
+                child
+            };
             let name = if ty(child) == "AstExprIndexExpr"
                 && resolve(&child["expr"])
                     .and_then(|n| field(n, &self.loader, "children", "children"))
@@ -1557,6 +1595,42 @@ mod tests {
             for (duplicate, expected) in [(false, "NEWCLOSURE"), (true, "DUPCLOSURE")] {
                 let (classifier, body) = closure_handler(numeric, duplicate);
                 assert_eq!(classifier.structural(&body).as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn classify_structural_closures_follow_mapped_prototype_tables() {
+        for (duplicate, expected) in [(false, "NEWCLOSURE"), (true, "DUPCLOSURE")] {
+            let (mut classifier, mut body) = closure_handler(true, duplicate);
+            classifier.loader["roles"]["protos"] = json!("PROTOS");
+            classifier.loader["roles"]["map"] = json!("PROTOMAP");
+            let child_id = body["body"][0]["values"][0].take();
+            body["body"][0]["values"][0] = json!({
+                "type":"AstExprIndexExpr", "expr":local("protos"),
+                "index":{"type":"AstExprCall","func":local("map"),"args":[local("child_id")],"self":false}
+            });
+            body["body"].as_array_mut().unwrap().insert(0, json!({
+                "type":"AstStatLocal", "vars":[{"location":"child_id"}], "values":[child_id]
+            }));
+            assert_eq!(classifier.structural(&body).as_deref(), Some(expected));
+            for invalid in ["owner", "mapper", "method", "extra_argument", "reassigned"] {
+                let mut changed = body.clone();
+                let lookup = &mut changed["body"][1]["values"][0];
+                match invalid {
+                    "owner" => lookup["expr"] = local("unrelated"),
+                    "mapper" => lookup["index"]["func"] = local("unrelated"),
+                    "method" => lookup["index"]["self"] = json!(true),
+                    "extra_argument" => lookup["index"]["args"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(local("unrelated")),
+                    "reassigned" => changed["body"].as_array_mut().unwrap().insert(1, json!({
+                        "type":"AstStatAssign", "vars":[local("child_id")], "values":[local("unrelated")]
+                    })),
+                    _ => unreachable!(),
+                }
+                assert_eq!(classifier.structural(&changed), None, "{invalid}");
             }
         }
     }

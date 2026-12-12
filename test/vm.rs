@@ -717,6 +717,31 @@ fn encoded_move_outside_trial_registers_is_not_classified_as_nop() {
 }
 
 #[test]
+fn modulo_partitioned_encoded_operands_classify_and_decode() {
+    let root=parse(r#"
+local handlers={}
+handlers[0]=function(op,r,a,b,c)
+ if op<80 then error("unsupported") elseif op==87 then
+  r[bit32.bxor(b,38)]=r[bit32.bxor(c,12)]-r[bit32.bxor(a,93)]
+ else error("unsupported") end
+end
+local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) handlers[op%3](op,r,a,b,c) end
+"#);
+    let mut l=simple_loader("local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) end");
+    l["simple_fn"]=root["body"][2]["func"].clone();
+    l["simple_table_items"]=json!([[root["body"][0]["vars"][0],[[0,root["body"][1]["values"][0]]]]]);
+    let m=classify::classify(&l,&json!({"protos":{},"simple":[87]}),std::time::Duration::from_secs(15)).unwrap();
+    assert_eq!(m["unknown"],json!([]));
+    assert_eq!(m["simple"]["87"]["name"],"SUB");
+    let d=dump(vec![rec(87,89,36,11,0,1,json!([]))],0);
+    let decoded=decode::Decoder::new(&d,&m,&layout()).decode(0,0).unwrap();
+    assert_eq!(decoded["ins"][0][0],"SUB");
+    assert_eq!(decoded["ins"][0][1]["A"],2);
+    assert_eq!(decoded["ins"][0][1]["B"],7);
+    assert_eq!(decoded["ins"][0][1]["C"],4);
+}
+
+#[test]
 fn inconclusive_masked_register_effects_remain_unknown() {
     let root=parse("local handlers={[87]=function(r,a,b) if a>=0 then r[bit32.bxor(b,123)]=r[bit32.bxor(a,211)] end end}\nlocal function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) handlers[op](r,a,b) end");
     let mut l = simple_loader("local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) end");
@@ -1050,6 +1075,40 @@ fn classifier_seed_preserves_latin1_table_keys_and_values() {
         &V::bytes(&[0, 128, 255])
     ));
     assert!(tab.get(&V::bytes(&[195, 191])).unwrap().is_nil());
+}
+
+#[test]
+fn classifier_seed_keeps_function_captures_within_each_trial() {
+    let root = parse("local counter=0\nlocal function increment() counter+=1 return counter end\nlocal handlers={increment,function() counter+=10 return counter end}");
+    let body = &root["body"];
+    let counter = luavm::location(&body[0]["vars"][0]);
+    let table_key = luavm::location(&body[2]["vars"][0]);
+    let items = &body[2]["values"][0]["items"];
+    let loader = json!({
+        "funcs":{luavm::location(&body[1]["name"]):body[1]["func"]},
+        "scalar_bindings":{counter:0},
+        "simple_table_items":[[body[2]["vars"][0],[[0,items[0]["value"]],[1,items[1]["value"]]]]]
+    });
+    let mut classifier = classify::Classifier::new(&loader, Default::default(), None);
+    let state = refspec::State::new("MOVE", 13, None, None, 0).unwrap();
+    let _heap = luavm::TrialHeap::new(vec![classifier.interp.globals.clone()]);
+    let first = classifier.seed(&state).unwrap().get(&table_key).unwrap();
+    let second = classifier.seed(&state).unwrap().get(&table_key).unwrap();
+    assert!(!luavm::lua_eq(&first, &second));
+    assert!(!luavm::lua_eq(
+        &first.get(&n(0)).unwrap(),
+        &second.get(&n(0)).unwrap()
+    ));
+    for (table, key, expected) in [
+        (&first, 0, 1),
+        (&first, 1, 11),
+        (&second, 0, 1),
+        (&first, 0, 12),
+    ] {
+        let function = table.get(&n(key)).unwrap();
+        let result = classifier.interp.call(function, vec![]).unwrap();
+        assert!(luavm::lua_eq(&result[0], &n(expected)), "{result:?}");
+    }
 }
 
 #[test]

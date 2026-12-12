@@ -82,9 +82,38 @@ fn statements(
     env: &Env,
     stores: &mut Vec<(Term, Term)>,
 ) -> Option<()> {
-    for statement in array(&block["body"]) {
+    let body = if ty(block) == "AstStatIf" {
+        std::slice::from_ref(block)
+    } else {
+        array(&block["body"])
+    };
+    for statement in body {
         match ty(statement) {
             "AstStatBlock" => statements(statement, locals, env, stores)?,
+            "AstStatIf" => {
+                let Term::Binary(op, left, right) = term(&statement["condition"], locals, env)?
+                else {
+                    return None;
+                };
+                let (Term::Number(a), Term::Number(b)) = (left.as_ref(), right.as_ref()) else {
+                    return None;
+                };
+                let selected = match op.as_str() {
+                    "CompareEq" => a == b,
+                    "CompareNe" => a != b,
+                    "CompareLt" => a < b,
+                    "CompareLe" => a <= b,
+                    "CompareGt" => a > b,
+                    "CompareGe" => a >= b,
+                    _ => return None,
+                };
+                statements(
+                    &statement[if selected { "thenbody" } else { "elsebody" }],
+                    locals,
+                    env,
+                    stores,
+                )?;
+            }
             "AstStatLocal" | "AstStatAssign" => {
                 let targets = array(&statement["vars"]);
                 let values = array(&statement["values"]);
@@ -233,21 +262,23 @@ pub(super) fn infer(classifier: &mut Classifier, op: i64) -> Result<Option<(Stri
         let Some(table) = env.get(&location(&item[0])) else {
             continue;
         };
-        let value = table.get(&V::Num(op as f64)).map_err(vmerr)?;
-        let V::Func(function) = value else {
-            continue;
-        };
-        let capture = captured.clone();
-        let node = function.node.clone();
-        table
-            .set(
-                V::Num(op as f64),
-                V::host("capture helper", move |_, args| {
-                    capture.borrow_mut().push((node.clone(), args));
-                    Ok(vec![])
-                }),
-            )
-            .map_err(vmerr)?;
+        // Let the dispatcher choose the helper, including modulo-partitioned tables.
+        for (key, value) in table.items().map_err(vmerr)? {
+            let V::Func(function) = value else {
+                continue;
+            };
+            let capture = captured.clone();
+            let node = function.node.clone();
+            table
+                .set(
+                    key,
+                    V::host("capture helper", move |_, args| {
+                        capture.borrow_mut().push((node.clone(), args));
+                        Ok(vec![])
+                    }),
+                )
+                .map_err(vmerr)?;
+        }
     }
     classifier.interp.steps = 0;
     classifier.interp.log.clear();
@@ -307,4 +338,76 @@ pub(super) fn infer(classifier: &mut Classifier, op: i64) -> Result<Option<(Stri
         return Ok(None);
     };
     Ok(suggestion(target, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modulo_partition_selects_encoded_operand_helper() {
+        let root = crate::astutil::parse_ast(
+            br#"
+local handlers={
+ [0]=function(r,a,b,c) r[bit32.bxor(b,38)]=r[bit32.bxor(c,12)]-r[bit32.bxor(a,93)] end,
+ [1]=function() error("wrong partition") end,
+ [2]=function() error("wrong partition") end,
+}
+local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) handlers[op%3](r,a,b,c) end
+"#,
+        )
+        .unwrap();
+        let table = &root["body"][0];
+        let loader = json!({"simple_fn":root["body"][1]["func"],
+            "call_roles":{"SIMPLE":["REGS","KGET","IMP","ENV","UP","OP","A","B","C","RF","HF","AUX"]},
+            "simple_table_items":[[table["vars"][0],array(&table["values"][0]["items"]).iter().enumerate().map(|(i,item)|json!([i,item["value"]])).collect::<Vec<_>>()]]});
+        let mut classifier = Classifier::new(&loader, BTreeMap::new(), None);
+        let expected = json!({"A":["B",38],"B":["C",12],"C":["A",93]});
+        assert_eq!(
+            infer(&mut classifier, 87).unwrap(),
+            Some(("SUB".into(), expected.clone()))
+        );
+        assert!(classifier
+            .matches(&Runner::Remapped(87, expected), "SUB", None, None, true)
+            .unwrap());
+    }
+
+    #[test]
+    fn partition_body_selects_only_known_opcode_comparisons() {
+        for (guard, accepted) in [
+            ("op==87", true),
+            ("op<100", true),
+            ("a>=0", false),
+            ("pcall(function() return true end)", false),
+            ("op==0", false),
+        ] {
+            let source = format!(
+                r#"
+local handlers={{[0]=function(op,r,a,b,c)
+ if {guard} then r[bit32.bxor(b,38)]=r[bit32.bxor(c,12)]-r[bit32.bxor(a,93)] else error("unsupported") end
+end}}
+local function h(r,k,imp,e,u,op,a,b,c,rf,hf,aux) handlers[op%3](op,r,a,b,c) end
+"#
+            );
+            let root = crate::astutil::parse_ast(source.as_bytes()).unwrap();
+            let table = &root["body"][0];
+            let loader = json!({"simple_fn":root["body"][1]["func"],
+                "call_roles":{"SIMPLE":["REGS","KGET","IMP","ENV","UP","OP","A","B","C","RF","HF","AUX"]},
+                "simple_table_items":[[table["vars"][0],[[0,table["values"][0]["items"][0]["value"]]]]]});
+            let mut classifier = Classifier::new(&loader, BTreeMap::new(), None);
+            let result = infer(&mut classifier, 87).unwrap();
+            if accepted {
+                let expected = json!({"A":["B",38],"B":["C",12],"C":["A",93]});
+                assert_eq!(result, Some(("SUB".into(), expected.clone())), "{guard}");
+                assert!(
+                    classifier
+                        .matches(&Runner::Remapped(87, expected), "SUB", None, None, true)
+                        .unwrap(),
+                    "{guard}"
+                );
+            } else {
+                assert!(result.is_none(), "{guard}");
+            }
+        }
+    }
 }

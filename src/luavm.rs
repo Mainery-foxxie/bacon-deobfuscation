@@ -76,7 +76,7 @@ pub struct LuaTable {
     used_as_metatable: bool,
 }
 pub struct Function {
-    pub node: Value,
+    pub node: Rc<Value>,
     pub cells: Cells,
 }
 type WeakTable = Weak<RefCell<LuaTable>>;
@@ -307,14 +307,17 @@ impl LuaValue {
     ) -> Self {
         Self::Host(name.to_owned(), Rc::new(f), roots)
     }
-    pub fn function(node: Value, cells: Cells) -> Self {
+    pub fn function(node: impl Into<Rc<Value>>, cells: Cells) -> Self {
         HEAP.with(|h| {
             let mut h = h.borrow_mut();
             let id = h.next;
             h.next += 1;
             h.cells.push((id, Rc::downgrade(&cells)));
         });
-        Self::Func(Rc::new(Function { node, cells }))
+        Self::Func(Rc::new(Function {
+            node: node.into(),
+            cells,
+        }))
     }
     pub fn is_nil(&self) -> bool {
         matches!(self, Self::Nil)

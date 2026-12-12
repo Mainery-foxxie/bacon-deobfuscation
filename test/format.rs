@@ -1240,6 +1240,56 @@ fn patch_tail_shapes() {
     }
 }
 
+#[test]
+fn patch_tail_follows_named_runner_field() {
+    let source = "local module=make()\nlocal env={}\nlocal key={}\nlocal result={p=module(env,key)}\nreturn result.p(...)";
+    let loader = loader::index_source(source.as_bytes()).unwrap();
+    let (_, replacement) = patch::tail_replacement(&loader).unwrap();
+    assert_eq!(replacement, "__DUMPER()");
+}
+
+#[test]
+fn patch_named_tail_does_not_repeat_initializer_or_run_application() {
+    let source = r#"local count=0
+local function module()
+    count+=1
+    assert(count==1, "initializer repeated")
+    return function() error("application executed") end
+end
+local result={p=module()}
+return result.p(...)"#;
+    let layout = loader::index_source(source.as_bytes()).unwrap();
+    let (last, replacement) = patch::tail_replacement(&layout).unwrap();
+    let src = astutil::Src::new(layout["text"].as_str().unwrap()).unwrap();
+    let (a, b) = src.span(&last).unwrap();
+    let mut script = src.bytes;
+    script.splice(a..b, replacement.bytes());
+    script.extend_from_slice(b"\nassert(count==1)\n");
+    let mut hooked = b"local function __DUMPER() print('tail hook') end\n".to_vec();
+    hooked.extend(script);
+    let result =
+        bgdeobf::sandbox::run_luau(&hooked, std::time::Duration::from_secs(5), 128, 1).unwrap();
+    assert_eq!(astutil::latin1(&result).trim(), "tail hook");
+}
+
+#[test]
+fn patch_named_tail_rejects_unproved_field_calls() {
+    for source in [
+        "local module=make() local result={p=module()} return result:p(...)",
+        "local module=make() local result={p=module(),p=other()} return result.p(...)",
+        "local module=make() local result={p=module()} result.p=other return result.p(...)",
+        "local module=make() local result={p=module()} mutate(result) return result.p(...)",
+        "local module=make() local result={p=module()} return result.p(effect())",
+        "local module=make() local result={p=global()} return result.p(...)",
+        "local module=make() local result={p=module(),[key]=other} return result.p(...)",
+        "local module=make() local result={p=module:run()} return result.p(...)",
+        "local module=make() local result={q=module()} return result.p(...)",
+    ] {
+        let layout = loader::index_source(source.as_bytes()).unwrap();
+        assert!(patch::tail_replacement(&layout).is_err(), "{source}");
+    }
+}
+
 fn page(data: &[u8], size: usize) -> Value {
     let alphabet: Vec<char> = (33u8..118).map(char::from).collect();
     let mut encoded = String::new();

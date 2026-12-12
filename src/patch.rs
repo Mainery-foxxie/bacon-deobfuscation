@@ -54,6 +54,41 @@ pub fn tail_replacement(loader: &Value) -> Result<(Value, String)> {
         }
         return Err(err("loader runner not recognised"));
     }
+    if ty(outer) == "AstExprIndexName"
+        && loc_of(&outer["expr"]).is_some()
+        && call["self"] != true
+        && array(&call["args"]).len() == 1
+        && ty(unparen(&call["args"][0])) == "AstExprVarargs"
+    {
+        let local = loc_of(&outer["expr"]).unwrap();
+        let decl = array(&loader["root"]["body"])
+            .iter()
+            .rev()
+            .nth(1)
+            .unwrap_or(&Value::Null);
+        let value = unparen(&decl["values"][0]);
+        let items = array(&value["items"]);
+        if ty(decl) == "AstStatLocal"
+            && array(&decl["vars"]).len() == 1
+            && lkey(&decl["vars"][0]) == lkey(local)
+            && array(&decl["values"]).len() == 1
+            && ty(value) == "AstExprTable"
+            && items.len() == 1
+        {
+            let item = &items[0];
+            let runner = unparen(&item["value"]);
+            if item["kind"] == "record"
+                && ty(&item["key"]) == "AstExprConstantString"
+                && item["key"]["value"] == outer["index"]
+                && ty(runner) == "AstExprCall"
+                && runner["self"] != true
+                && loc_of(&runner["func"]).is_some()
+            {
+                // The adjacent constructor already called the module exactly once.
+                return Ok((last.clone(), "__DUMPER()".into()));
+            }
+        }
+    }
     let local = loc_of(&call["func"]).ok_or_else(|| err("loader tail not recognised"))?;
     let key = lkey(local);
     let f = &loader["funcs"][key];
