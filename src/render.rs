@@ -75,5 +75,14 @@ pub fn render(
     }
     text.push_str(&lines.join("\n"));
     text.push('\n');
-    Ok(json!({"text":text,"log":printer.gen.log}))
+    let boundaries = printer
+        .gen
+        .log
+        .iter()
+        .filter(|line| line.starts_with("semantic-boundary: late-open-call"))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(json!({"text":text,"log":printer.gen.log,
+        "open_result_continuations":printer.open_result_continuations,
+        "semantic_boundaries":boundaries}))
 }

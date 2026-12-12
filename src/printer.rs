@@ -155,6 +155,7 @@ pub struct Printer {
     pub used_keys: BTreeSet<String>,
     children: BTreeMap<usize, Function>,
     pub fn_text: BTreeMap<i64, String>,
+    pub open_result_continuations: usize,
 }
 impl Printer {
     pub fn new(
@@ -178,6 +179,7 @@ impl Printer {
             used_keys: BTreeSet::new(),
             children: BTreeMap::new(),
             fn_text: BTreeMap::new(),
+            open_result_continuations: 0,
         }
     }
     pub fn name_of(&mut self, w: WebId, sc: &Rc<Scope>) -> String {
@@ -274,7 +276,7 @@ impl Printer {
         }
     }
     fn cut(x: &E) -> E {
-        if matches!(x.as_ref(), Expr::Call { .. }) {
+        if matches!(x.as_ref(), Expr::Call { .. } | Expr::OpenCall { .. }) {
             paren(x.clone())
         } else {
             x.clone()
@@ -382,6 +384,60 @@ impl Printer {
                 } else {
                     format!("{object}({})", texts.join(", "))
                 }
+            }
+            Expr::OpenCall {
+                func,
+                args,
+                producer,
+                results,
+            } => {
+                self.open_result_continuations += 1;
+                if *results < 0 {
+                    return Err(err("invalid open-call result count"));
+                }
+                let mut values = args
+                    .iter()
+                    .map(|arg| self.ex(arg, sc, ind, 0))
+                    .collect::<Result<Vec<_>>>()?;
+                values.push(self.ex(producer, sc, ind, 0)?);
+                let callee = self.atom(func, sc, ind)?;
+                let mut used = BTreeSet::new();
+                if let Expr::Imp(path) = func.as_ref() {
+                    used.extend(path.first().cloned());
+                }
+                let mut fresh = |base: String| {
+                    let mut name = base.clone();
+                    let mut suffix = 2;
+                    while self.reserved.contains(&name) || sc.visible(&name) || used.contains(&name)
+                    {
+                        name = format!("{base}_{suffix}");
+                        suffix += 1;
+                    }
+                    used.insert(name.clone());
+                    name
+                };
+                let mut parameters = (0..args.len())
+                    .map(|i| fresh(format!("__openArg{}", i + 1)))
+                    .collect::<Vec<_>>();
+                parameters.push("...".into());
+                let call = format!("{callee}({})", parameters.join(", "));
+                let body = match *results {
+                    0 => format!("return {call}"),
+                    1 => format!("{call}\n{ind}\treturn"),
+                    2 => format!("return ({call})"),
+                    count => {
+                        let names = (1..count)
+                            .map(|i| fresh(format!("__openResult{i}")))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("local {names} = {call}\n{ind}\treturn {names}")
+                    }
+                };
+                format!(
+                    "(function({})\n{ind}\t{body}\n{ind}end)({})",
+                    parameters.join(", "),
+                    values.join(", ")
+                )
             }
             Expr::Bin(op, l, r) => {
                 if matches!(op.as_str(), "<" | "<=")
@@ -557,7 +613,7 @@ impl Printer {
         };
         let name = match x.as_ref() {
             Expr::Imp(p) if p.len() == 1 => Some(p[0].as_str()),
-            Expr::Call { func, .. } => {
+            Expr::Call { func, .. } | Expr::OpenCall { func, .. } => {
                 if let Expr::Imp(p) = func.as_ref() {
                     if p.len() == 1 {
                         Some(p[0].as_str())
@@ -583,28 +639,35 @@ impl Printer {
         let mut i = 0;
         while i < body.len() {
             let s = &body[i];
-            let lines = if let Some((targets, n)) = self.multi_assign(body, i) {
-                let value = if let Stmt::LocalN(_, x) = s {
-                    x
+            let mut lines =
+                if let Some((lines, count)) = self.snapshot_scope(&body[i..], sc, ind)? {
+                    i += count - 1;
+                    lines
+                } else if let Some((targets, n)) = self.multi_assign(body, i) {
+                    let value = if let Stmt::LocalN(_, x) = s {
+                        x
+                    } else {
+                        unreachable!()
+                    };
+                    let mut xs = vec![];
+                    for t in targets {
+                        xs.push(self.ex(&t, sc, ind, 0)?);
+                    }
+                    i += n;
+                    vec![format!(
+                        "{ind}{} = {}",
+                        xs.join(", "),
+                        self.ex(value, sc, ind, 0)?
+                    )]
                 } else {
-                    unreachable!()
+                    self.stmt(s, sc, ind, &body[i + 1..])?
                 };
-                let mut xs = vec![];
-                for t in targets {
-                    xs.push(self.ex(&t, sc, ind, 0)?);
-                }
-                i += n;
-                vec![format!(
-                    "{ind}{} = {}",
-                    xs.join(", "),
-                    self.ex(value, sc, ind, 0)?
-                )]
-            } else {
-                self.stmt(s, sc, ind, &body[i + 1..])?
-            };
             i += 1;
             if lines.is_empty() {
                 continue;
+            }
+            if out.is_empty() && lines[0].starts_with(&format!("{ind};")) {
+                lines[0].remove(ind.len());
             }
             let n: usize = lines.iter().map(|s| s.matches('\n').count() + 1).sum();
             let kind = if n == 1 {
@@ -626,6 +689,82 @@ impl Printer {
         }
         Ok(out)
     }
+    fn snapshot_scope(
+        &mut self,
+        body: &[Stmt],
+        sc: &Rc<Scope>,
+        ind: &str,
+    ) -> Result<Option<(Vec<String>, usize)>> {
+        let snapshots: Vec<_> = body.iter().take_while(|s| matches!(s,
+            Stmt::Local(w, value) if self.gen.ctx.webs[*w].kind == "snapshot"
+                && value.as_ref().is_none_or(|x| x.is_const() || matches!(x.as_ref(), Expr::Var(_)))))
+            .filter_map(|s| if let Stmt::Local(w, _) = s { Some(*w) } else { None }).collect();
+        if snapshots.is_empty() {
+            return Ok(None);
+        }
+        let Some(
+            consumer @ (Stmt::Local(_, Some(_))
+            | Stmt::Assign(_, _)
+            | Stmt::Call(_)
+            | Stmt::CallCond(_)
+            | Stmt::Return(_)),
+        ) = body.get(snapshots.len())
+        else {
+            return Ok(None);
+        };
+        fn captures(x: &E, w: WebId) -> bool {
+            match x.as_ref() {
+                Expr::Func { caps, .. } => caps.contains(&w),
+                _ => children(x).iter().any(|x| captures(x, w)),
+            }
+        }
+        let heads = crate::post::head_exprs(consumer).unwrap_or_default();
+        if !snapshots
+            .iter()
+            .all(|w| heads.iter().any(|x| captures(x, *w)))
+        {
+            return Ok(None);
+        }
+        if matches!(consumer, Stmt::Local(w, Some(value)) if captures(value, *w)) {
+            return Ok(None);
+        }
+        let mut end = snapshots.len() + 1;
+        while matches!(body.get(end), Some(Stmt::Assign(target, value))
+            if matches!(target.as_ref(), Expr::Var(w) if snapshots.contains(w))
+                && matches!(value.as_ref(), Expr::Var(_)))
+        {
+            end += 1;
+        }
+        let later = crate::post::count_uses(&body[end..]);
+        if snapshots.iter().any(|w| later.contains_key(w)) {
+            return Ok(None);
+        }
+        let mut out = vec![];
+        let consumer = if let Stmt::Local(w, Some(value)) = consumer {
+            if let Some(hint) = suggest(value, &self.gen.ctx) {
+                self.gen.ctx.webs[*w].hint = Some(hint);
+            }
+            out.extend(self.stmt(&Stmt::Local(*w, None), sc, ind, &body[end..])?);
+            Stmt::Assign(var(*w), value.clone())
+        } else {
+            consumer.clone()
+        };
+        let inner = Scope::new(Some(sc.clone()), false);
+        let ind2 = format!("{ind}\t");
+        out.push(format!("{ind}do"));
+        // Only lexical scope changes: copy reads, closure creation, and self-copy assignments stay ordered.
+        for (i, original) in body[..end].iter().enumerate() {
+            let statement = if i == snapshots.len() {
+                &consumer
+            } else {
+                original
+            };
+            out.extend(self.stmt(statement, &inner, &ind2, &body[i + 1..])?);
+        }
+        out.push(format!("{ind}end"));
+        Ok(Some((out, end)))
+    }
+
     fn multi_assign(&self, body: &[Stmt], i: usize) -> Option<(Vec<E>, usize)> {
         let ws = if let Stmt::LocalN(ws, _) = &body[i] {
             ws
@@ -768,7 +907,7 @@ impl Printer {
                         format!("{ind}end"),
                     ]
                 } else {
-                    vec![format!("{ind}local _ = {}", self.ex(x, sc, ind, 0)?)]
+                    vec![format!("{ind}do local _ = {} end", self.ex(x, sc, ind, 0)?)]
                 }
             }
             Stmt::Return(xs) => {
@@ -911,4 +1050,28 @@ fn event_params(event: &str) -> Option<Vec<&'static str>> {
         "OnClientEvent" | "Died" => vec![],
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod output_discard_tests {
+    use super::*;
+
+    #[test]
+    fn discarded_conditions_do_not_declare_an_underscore_binding() {
+        let mut printer = Printer::new(
+            Generator::new(BTreeMap::new()),
+            BTreeSet::new(),
+            BTreeMap::new(),
+            false,
+        );
+        let lines = printer
+            .block(
+                &[Stmt::CallCond(e(Expr::Global("observable".into())))],
+                &Scope::new(None, false),
+                "",
+            )
+            .unwrap();
+        assert!(!lines[0].starts_with("local _ ="));
+        assert!(lines.iter().any(|line| line.contains("observable")));
+    }
 }

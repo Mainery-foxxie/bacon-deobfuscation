@@ -194,7 +194,7 @@ pub fn attach(program: &mut Value, layout: &Value) -> Result<()> {
                         .and_then(|k| mapped.get(&k))
                         .ok_or_else(|| err("dynamic native child prototype"))?;
                     if !selected.contains_key(id) {
-                        return Err(err("native body refers to a record-only child"));
+                        return Err(err(format!("native body refers to record-only child {id}; a closure capture and return adapter is required")));
                     }
                     edits.push((source.span(n)?, format!("__bg_nativeProtos[{id}]")));
                     continue;
@@ -350,4 +350,39 @@ fn literal(c: &Value) -> Result<String> {
         ),
         _ => return Err(err("unsupported decoded native constant")),
     })
+}
+
+#[cfg(test)]
+mod output_native_tests {
+    use super::*;
+
+    #[test]
+    fn record_child_requires_an_explicit_native_capture_and_return_adapter() {
+        for expression in ["make(protos[2], {})", "protos[2][1]", "protos[2][2]"] {
+            let source = format!("local protos, make, env\nlocal function map(id) return id end\nprotos[1] = function() return {expression} end\n");
+            let root = astutil::parse_ast(source.as_bytes()).unwrap();
+            let mapper = &root["body"][1];
+            let mut layout = json!({
+                "text": source,
+                "role_local": {
+                    "PROTOS": root["body"][0]["vars"][0],
+                    "MK": root["body"][0]["vars"][1],
+                    "ENV": root["body"][0]["vars"][2],
+                    "PROTOMAP": mapper["name"],
+                },
+                "funcs": {},
+                "native_bodies": {"1": {"block": root["body"][2]}},
+                "numeric_fields": {"native_handler": 1, "native_direct": 2},
+            });
+            layout["funcs"][lkey(&mapper["name"])] = mapper["func"].clone();
+            let mut program = json!({"protos": {
+                "1": {"decoded": {}, "consts": {}, "np": 0, "rs": 0, "ms": 1},
+                "2": {"decoded": {"0": {}}},
+            }});
+            let error = attach(&mut program, &layout).unwrap_err().to_string();
+            assert!(error.contains("record-only child"), "{error}");
+            assert!(program["native_prelude"].is_null());
+            assert!(program["protos"]["1"]["native"].is_null());
+        }
+    }
 }

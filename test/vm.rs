@@ -533,17 +533,43 @@ fn fused_loop_hoists_inner_reads_and_keeps_unrelated_blocks() {
     assert_eq!(front, hoisted);
 }
 #[test]
+fn numeric_call_metadata_reads_do_not_imply_a_closure() {
+    let root = parse(
+        r#"local function h(M, r, a, b, c, nxt, top)
+ local child = {[3] = 0}
+ for i = 0, child[3] - 1 do local unused = M[26][i] end
+ local last = b == 0 and top or a + b - 1
+ local values = table.pack(r[a](table.unpack(r, a + 1, last)))
+ if c == 0 then
+  for i = 1, values.n do r[a + i - 1] = values[i] end
+  top = a + values.n - 1
+ else
+  for i = 1, c - 1 do r[a + i - 1] = values[i] end
+ end
+ return nxt, top
+end"#,
+    );
+    let f = &root["body"][0]["func"];
+    let layout = json!({"layout":"numeric","numeric_fields":{"num_upvalues":3,"children":26},"role_local":{"PROTO":f["args"][0]}});
+    let classifier = classify::Classifier::new(&layout, Default::default(), None);
+    assert_eq!(classifier.structural(&f["body"]), None);
+}
+
+#[test]
 fn numeric_closures_use_derived_proto_fields() {
     for (source, expected) in [
         (
-            "local function h(M,K) local x=M[3];local y=M[7][x];K(1) end",
+            "local function h(M,K,make,rf) local child=M[7][rf];local nup=child[3];return make(child,{}) end",
             "NEWCLOSURE",
         ),
-        ("local function h(M,K) local x=M[3];K(x) end", "DUPCLOSURE"),
+        (
+            "local function h(M,K,make,rf) local child=K(rf);local nup=child[3];return make(child,{}) end",
+            "DUPCLOSURE",
+        ),
     ] {
         let root = parse(source);
         let f = &root["body"][0]["func"];
-        let l = json!({"layout":"numeric","numeric_fields":{"num_upvalues":3,"children":7},"role_local":{"PROTO":f["args"][0],"KGET":f["args"][1]}});
+        let l = json!({"layout":"numeric","numeric_fields":{"num_upvalues":3,"children":7},"role_local":{"PROTO":f["args"][0],"KGET":f["args"][1],"MK":f["args"][2]}});
         let c = classify::Classifier::new(&l, Default::default(), None);
         assert_eq!(c.structural(&f["body"]).as_deref(), Some(expected));
     }

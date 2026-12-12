@@ -1,6 +1,6 @@
 //! Value/boolean folding, safe inlining, constructors and lexical declaration repair.
 use crate::error::Result;
-use crate::gen::{has_call, negate};
+use crate::gen::{negate, pure_cond};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -35,6 +35,17 @@ pub fn map_expr(x: &E, f: &mut impl FnMut(&E) -> Option<E>) -> E {
             func: map_expr(func, f),
             args: args.iter().map(|x| map_expr(x, f)).collect(),
             method: method.clone(),
+        }),
+        Expr::OpenCall {
+            func,
+            args,
+            producer,
+            results,
+        } => e(Expr::OpenCall {
+            args: args.iter().map(|arg| map_expr(arg, f)).collect(),
+            producer: map_expr(producer, f),
+            func: map_expr(func, f),
+            results: *results,
         }),
         Expr::Bin(op, l, r) => bin(op, map_expr(l, f), map_expr(r, f)),
         Expr::Not(x) => not(map_expr(x, f)),
@@ -101,16 +112,7 @@ fn mk_set(w: WebId, x: E, declare: bool) -> Stmt {
     }
 }
 fn stable_simple(x: &E) -> bool {
-    match x.as_ref() {
-        Expr::Str(_) | Expr::Num(..) | Expr::Bool(_) | Expr::Nil | Expr::Imp(_) | Expr::Var(_) => {
-            true
-        }
-        Expr::Idx(o, k) => {
-            (matches!(k, Key::Str(_)) || matches!(k,Key::Expr(k)if k.is_const()))
-                && stable_simple(o)
-        }
-        _ => false,
-    }
+    x.is_const() || matches!(x.as_ref(), Expr::Var(_))
 }
 fn single_set(body: &[Stmt], w: Option<WebId>) -> Option<(WebId, E, bool)> {
     if body.len() != 1 {
@@ -137,7 +139,7 @@ fn chain(xs: &[E], op: &str) -> E {
     }
     x
 }
-fn try_and_or(s1: &Stmt, s2: &Stmt) -> Option<Stmt> {
+fn try_and_or(s1: &Stmt, s2: &Stmt, ctx: Option<&Context>) -> Option<Stmt> {
     let w = target(s1)?;
     let (c, t, el) = if let Stmt::If(c, t, el) = s2 {
         (c, t, el)
@@ -163,7 +165,13 @@ fn try_and_or(s1: &Stmt, s2: &Stmt) -> Option<Stmt> {
     };
     let a = value(s1)?;
     let b = if refs(&b, w) {
-        if !stable_simple(&a) || refs(&a, w) {
+        if !stable_simple(&a)
+            || refs(&a, w)
+            || !(a.is_const()
+                || pure_cond(&b)
+                || matches!(a.as_ref(), Expr::Var(v) if ctx.is_some_and(|ctx|
+                    !ctx.webs[*v].captured && ctx.webs[*v].owner == ctx.webs[w].owner)))
+        {
             return None;
         }
         map_expr(&b, &mut |x| {
@@ -208,7 +216,7 @@ fn try_bool_acc(s1: &Stmt, s2: &Stmt) -> Option<Stmt> {
         matches!(s1, Stmt::Local(..)),
     ))
 }
-fn try_ternary(s: &Stmt) -> Option<Stmt> {
+fn try_ternary(s: &Stmt, ctx: Option<&Context>) -> Option<Stmt> {
     let (c, th, el) = if let Stmt::If(c, t, e) = s {
         (c, t, e)
     } else {
@@ -225,6 +233,7 @@ fn try_ternary(s: &Stmt) -> Option<Stmt> {
                 if let Some(w) = target(&a[0]) {
                     if matches!(ic.as_ref(),Expr::Not(v)if matches!(v.as_ref(),Expr::Var(v)if *v==w))
                         && ie.is_empty()
+                        && ctx.is_some_and(|ctx| !ctx.webs[w].captured)
                     {
                         if let (Some((_, v1, _)), Some((_, v2, d2))) =
                             (single_set(it, Some(w)), single_set(b, Some(w)))
@@ -326,14 +335,22 @@ fn recurse(body: Body, mut f: impl FnMut(Body) -> Body) -> Body {
         .collect()
 }
 pub fn fold_values(body: Body) -> Body {
-    let mut body = recurse(body, fold_values);
+    fold_values_in(body, None)
+}
+fn fold_values_in(body: Body, ctx: Option<&Context>) -> Body {
+    let mut body = recurse(body, |b| fold_values_in(b, ctx));
     loop {
         let mut out = vec![];
         let mut i = 0;
         let mut changed = false;
         while i < body.len() {
-            if i + 1 < body.len() {
-                if let Some(r) = try_and_or(&body[i], &body[i + 1])
+            if i + 1 < body.len()
+                && (target(&body[i]).is_some_and(|w| ctx.is_some_and(|ctx| !ctx.webs[w].captured))
+                    || matches!(&body[i + 1], Stmt::If(c, t, e) if pure_cond(c)
+                        && t.iter().chain(e).all(|s| target(s).is_some()
+                            && value(s).is_some_and(|v| pure_cond(&v)))))
+            {
+                if let Some(r) = try_and_or(&body[i], &body[i + 1], ctx)
                     .or_else(|| try_bool_acc(&body[i], &body[i + 1]))
                 {
                     out.push(r);
@@ -342,7 +359,7 @@ pub fn fold_values(body: Body) -> Body {
                     continue;
                 }
             }
-            if let Some(r) = try_ternary(&body[i]) {
+            if let Some(r) = try_ternary(&body[i], ctx) {
                 out.push(r);
                 changed = true;
             } else {
@@ -478,7 +495,11 @@ impl Inline<'_> {
                 self.bad = true;
             }
             self.done = true;
-            return if many && matches!(self.repl.as_ref(), Expr::Call { .. } | Expr::Multi(_)) {
+            return if many
+                && matches!(
+                    self.repl.as_ref(),
+                    Expr::Call { .. } | Expr::OpenCall { .. } | Expr::Multi(_)
+                ) {
                 paren(self.repl.clone())
             } else {
                 self.repl.clone()
@@ -491,14 +512,23 @@ impl Inline<'_> {
             self.eff = true;
         }
         match x.as_ref() {
-            Expr::Str(_)
-            | Expr::Num(..)
-            | Expr::Bool(_)
-            | Expr::Nil
-            | Expr::Imp(_)
-            | Expr::Var(_)
-            | Expr::Upv(_)
-            | Expr::Func { .. } => x.clone(),
+            Expr::Str(_) | Expr::Num(..) | Expr::Bool(_) | Expr::Nil | Expr::Func { .. } => {
+                x.clone()
+            }
+            Expr::Imp(_) => {
+                self.reads = true;
+                self.eff = true;
+                x.clone()
+            }
+            Expr::Upv(_) => {
+                self.reads = true;
+                x.clone()
+            }
+            Expr::Var(w) => {
+                self.reads |= self.ctx.webs[*w].captured
+                    || self.owner.is_some() && self.ctx.webs[*w].owner != self.owner;
+                x.clone()
+            }
             Expr::Global(_) => {
                 self.reads = true;
                 self.eff = true;
@@ -516,6 +546,27 @@ impl Inline<'_> {
                     func,
                     args,
                     method: method.clone(),
+                })
+            }
+            Expr::OpenCall {
+                func,
+                args,
+                producer,
+                results,
+            } => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.visit(arg, false, cond, false))
+                    .collect();
+                let producer = self.visit(producer, false, cond, false);
+                self.eff = true;
+                let func = self.visit(func, false, cond, false);
+                self.eff = true;
+                e(Expr::OpenCall {
+                    func,
+                    args,
+                    producer,
+                    results: *results,
                 })
             }
             Expr::Idx(o, k) => {
@@ -604,8 +655,10 @@ pub fn inline_use(
         reads: false,
         done: false,
         bad: false,
-        rc: has_call(repl),
-        simple: repl.is_const() || matches!(repl.as_ref(), Expr::Imp(_) | Expr::Var(_)),
+        rc: !pure_cond(repl),
+        simple: repl.is_const()
+            || matches!(repl.as_ref(), Expr::Var(w) if !ctx.webs[*w].captured
+                && (owner.is_none() || ctx.webs[*w].owner == owner)),
         rcond: condlike(repl),
     };
     let out = heads
@@ -721,6 +774,7 @@ pub fn fold_tables(body: Body, ctx: &Context) -> Body {
                             }
                         };
                         if refs(v, *w)
+                            || ctx.webs[*w].captured && !pure_cond(v)
                             || t.fields.iter().any(|(k, v)| *k == key && v.is_some())
                             || added.iter().any(|(k, _)| *k == key)
                         {
@@ -784,7 +838,9 @@ pub fn fold_lists(body: Body, ctx: &Context) -> Body {
                 {
                     let mut j = i + 1;
                     while j < body.len() && slot_store(&body[j], w).is_none() {
-                        if count_uses(&body[j..j + 1]).get(&w).is_some_and(|n| *n > 0) {
+                        if ctx.webs[w].captured
+                            || count_uses(&body[j..j + 1]).get(&w).is_some_and(|n| *n > 0)
+                        {
                             break;
                         }
                         j += 1;
@@ -794,7 +850,10 @@ pub fn fold_lists(body: Body, ctx: &Context) -> Body {
                         let Some((n, v)) = slot_store(&body[j + vals.len()], w) else {
                             break;
                         };
-                        if n != (vals.len() + 1) as f64 || refs(&v, w) {
+                        if n != (vals.len() + 1) as f64
+                            || refs(&v, w)
+                            || ctx.webs[w].captured && !pure_cond(&v)
+                        {
                             break;
                         }
                         let is_multi = matches!(v.as_ref(), Expr::Multi(_));
@@ -867,6 +926,7 @@ fn inline_aliases(body: &[Stmt], ctx: &Context, owner: Option<usize>) -> BTreeMa
                 if av.kind == "var"
                     && !assigned.contains(a)
                     && !assigned.contains(b)
+                    && !bv.captured
                     && bv.defs.len() <= 1
                     && matches!(bv.kind, "var" | "param")
                     && !capset.contains(a)
@@ -1186,7 +1246,7 @@ pub fn post_passes(mut body: Body, ctx: &mut Context, owner: Option<usize>) -> R
         let before = body.clone();
         let uses = count_uses(&body);
         body = merge_boolean_join(body, ctx, &uses);
-        body = fold_values(body);
+        body = fold_values_in(body, Some(ctx));
         body = fold_lists(body, ctx);
         body = fold_tables(body, ctx);
         let mut cnt = count_uses(&body);
@@ -1205,4 +1265,175 @@ pub fn post_passes(mut body: Body, ctx: &mut Context, owner: Option<usize>) -> R
     body = fold_lists(body, ctx);
     check_open_lists(&body)?;
     hoist_decls(body)
+}
+
+#[cfg(test)]
+mod output_fold_tests {
+    use super::*;
+    use crate::gen::Generator;
+
+    fn call(name: &str) -> E {
+        e(Expr::Call {
+            func: e(Expr::Global(name.into())),
+            args: vec![],
+            method: None,
+        })
+    }
+
+    #[test]
+    fn value_folds_do_not_repeat_index_reads() {
+        let body = vec![
+            Stmt::Local(0, Some(idx(var(1), Key::Str("value".into())))),
+            Stmt::If(var(0), vec![Stmt::Assign(var(0), var(0))], vec![]),
+        ];
+        assert_eq!(fold_values(body.clone()), body);
+    }
+
+    #[test]
+    fn captured_initial_assignment_survives_value_folding() {
+        let mut ctx = Generator::new(BTreeMap::new()).ctx;
+        let w = ctx.web("var", Some(0), 0);
+        ctx.webs[w].captured = true;
+        let body = vec![
+            Stmt::Assign(var(w), e(Expr::Bool(false))),
+            Stmt::If(
+                bin("==", call("observe"), e(Expr::Bool(true))),
+                vec![Stmt::Assign(var(w), nil())],
+                vec![],
+            ),
+        ];
+        assert_eq!(post_passes(body.clone(), &mut ctx, Some(0)).unwrap(), body);
+    }
+
+    #[test]
+    fn captured_table_is_created_before_observing_call() {
+        let mut ctx = Generator::new(BTreeMap::new()).ctx;
+        let w = ctx.web("var", Some(0), 0);
+        ctx.webs[w].captured = true;
+        let body = vec![
+            Stmt::Local(w, Some(e(Expr::Table(Table::new(vec![]))))),
+            Stmt::Assign(idx(var(w), Key::Str("value".into())), call("observe")),
+        ];
+        assert_eq!(fold_tables(body.clone(), &ctx), body);
+        let list = vec![
+            Stmt::Local(w, Some(e(Expr::Table(Table::new(vec![]))))),
+            Stmt::Assign(
+                idx(var(w), Key::Expr(e(Expr::Num(1.0, true)))),
+                call("observe"),
+            ),
+        ];
+        assert_eq!(fold_lists(list.clone(), &ctx), list);
+        let delayed = vec![
+            list[0].clone(),
+            Stmt::Call(call("observe")),
+            Stmt::Assign(
+                idx(var(w), Key::Expr(e(Expr::Num(1.0, true)))),
+                e(Expr::Bool(true)),
+            ),
+        ];
+        assert_eq!(fold_lists(delayed.clone(), &ctx), delayed);
+    }
+
+    #[test]
+    fn captured_constructors_with_harmless_values_still_fold() {
+        let mut ctx = Generator::new(BTreeMap::new()).ctx;
+        let w = ctx.web("var", Some(0), 0);
+        ctx.webs[w].captured = true;
+        let body = vec![
+            Stmt::Local(w, Some(e(Expr::Table(Table::new(vec![]))))),
+            Stmt::Assign(idx(var(w), Key::Str("value".into())), e(Expr::Bool(true))),
+        ];
+        assert_eq!(fold_tables(body.clone(), &ctx).len(), 1);
+        let list = vec![
+            body[0].clone(),
+            Stmt::Assign(
+                idx(var(w), Key::Expr(e(Expr::Num(1.0, true)))),
+                e(Expr::Bool(true)),
+            ),
+        ];
+        assert_eq!(fold_lists(list, &ctx).len(), 1);
+    }
+
+    #[test]
+    fn captured_snapshot_cannot_move_after_a_call() {
+        let mut ctx = Generator::new(BTreeMap::new()).ctx;
+        let captured = ctx.web("var", Some(0), 0);
+        ctx.webs[captured].captured = true;
+        let snapshot = ctx.web("var", Some(0), 0);
+        for effect in [
+            call("mutate"),
+            e(Expr::Imp(vec!["namespace".into(), "member".into()])),
+        ] {
+            assert!(inline_use(
+                &[bin("+", effect, var(snapshot))],
+                snapshot,
+                &var(captured),
+                false,
+                false,
+                &ctx,
+                Some(0),
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn short_circuit_snapshot_is_not_reread_after_mutation() {
+        let mut ctx = Generator::new(BTreeMap::new()).ctx;
+        let captured = ctx.web("var", Some(0), 0);
+        ctx.webs[captured].captured = true;
+        let snapshot = ctx.web("var", Some(0), 0);
+        let body = vec![
+            Stmt::Local(snapshot, Some(var(captured))),
+            Stmt::If(
+                var(snapshot),
+                vec![Stmt::Assign(
+                    var(snapshot),
+                    bin("+", call("mutate"), var(snapshot)),
+                )],
+                vec![],
+            ),
+        ];
+        assert_eq!(post_passes(body.clone(), &mut ctx, Some(0)).unwrap(), body);
+    }
+
+    #[test]
+    fn public_value_fold_keeps_safe_uncaptured_short_circuits() {
+        let body = vec![
+            Stmt::Local(0, Some(e(Expr::Bool(true)))),
+            Stmt::If(var(0), vec![Stmt::Assign(var(0), nil())], vec![]),
+        ];
+        assert_eq!(fold_values(body).len(), 1);
+    }
+
+    #[test]
+    fn alias_fold_keeps_a_captured_value_snapshot() {
+        let mut ctx = Generator::new(BTreeMap::new()).ctx;
+        let captured = ctx.web("var", Some(0), 0);
+        ctx.webs[captured].captured = true;
+        let snapshot = ctx.web("var", Some(0), 0);
+        let body = vec![
+            Stmt::Local(snapshot, Some(var(captured))),
+            Stmt::Return(vec![bin("+", call("mutate"), var(snapshot))]),
+        ];
+        assert_eq!(post_passes(body.clone(), &mut ctx, Some(0)).unwrap(), body);
+    }
+
+    #[test]
+    fn effectful_replacement_cannot_cross_an_earlier_capture_read() {
+        let mut ctx = Generator::new(BTreeMap::new()).ctx;
+        let captured = ctx.web("var", Some(0), 0);
+        ctx.webs[captured].captured = true;
+        let temporary = ctx.web("var", Some(0), 0);
+        assert!(inline_use(
+            &[bin("+", var(captured), var(temporary))],
+            temporary,
+            &call("mutate"),
+            false,
+            false,
+            &ctx,
+            Some(0),
+        )
+        .is_none());
+    }
 }

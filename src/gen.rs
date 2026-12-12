@@ -13,7 +13,8 @@ pub fn negate(x: E) -> E {
     }
 }
 pub fn has_call(x: &E) -> bool {
-    matches!(x.as_ref(), Expr::Call { .. }) || children(x).iter().any(has_call)
+    matches!(x.as_ref(), Expr::Call { .. } | Expr::OpenCall { .. })
+        || children(x).iter().any(has_call)
 }
 pub fn camel(s: &str) -> Option<String> {
     let mut s: String = s
@@ -106,6 +107,7 @@ pub fn suggest(x: &E, ctx: &Context) -> Option<Hint> {
             }
             None
         }
+        Expr::OpenCall { func, .. } => suggest(func, ctx),
         Expr::Idx(_, Key::Str(k)) => camel(k).map(Hint::Name),
         Expr::Var(w) => ctx.webs[*w].hint.clone(),
         Expr::Bin(op, _, r) if op == "and" => suggest(r, ctx),
@@ -265,20 +267,14 @@ impl Generator {
         Structurer::new(f, &mut self.log)?.run()
     }
 }
-fn pure_cond(x: &E) -> bool {
+pub(crate) fn pure_cond(x: &E) -> bool {
     match x.as_ref() {
-        Expr::Str(_)
-        | Expr::Num(..)
-        | Expr::Bool(_)
-        | Expr::Nil
-        | Expr::Imp(_)
-        | Expr::Var(_)
-        | Expr::Upv(_) => true,
-        Expr::Idx(o, k) => {
-            (matches!(k, Key::Str(_)) || matches!(k,Key::Expr(k) if k.is_const())) && pure_cond(o)
+        Expr::Str(_) | Expr::Num(..) | Expr::Bool(_) | Expr::Nil | Expr::Var(_) | Expr::Upv(_) => {
+            true
         }
-        Expr::Bin(_, l, r) => pure_cond(l) && pure_cond(r),
-        Expr::Not(x) => pure_cond(x),
+        // Indexing, global reads and nonlogical operators can invoke user code or raise errors.
+        Expr::Bin(op, l, r) if matches!(op.as_str(), "and" | "or") => pure_cond(l) && pure_cond(r),
+        Expr::Not(x) | Expr::Paren(x) => pure_cond(x),
         _ => false,
     }
 }
@@ -428,6 +424,63 @@ impl<'a> Evaluator<'a> {
             self.g.ctx.webs[w].keep = true;
         }
     }
+    fn immutable_capture(&self, w: WebId) -> bool {
+        let web = &self.g.ctx.webs[w];
+        if web.owner != Some(self.f.id)
+            || web.defs.len() != 1
+            || !(web.kind == "param"
+                || web.kind == "var"
+                    && web.defs[0].node.is_some_and(|node| {
+                        self.f.nodes[node].blk == self.f.entry_block
+                            && self.f.blocks[self.f.entry_block].pred.is_empty()
+                    }))
+        {
+            return false;
+        }
+        // shortcut: guarded/loop definitions keep copies; broaden only with lifetime/dominance proof.
+        let mut pending = vec![];
+        for &(node, register) in &web.uses {
+            let node = &self.f.nodes[node];
+            for (index, &(mode, captured)) in node.a.caps.iter().enumerate() {
+                if !(0..=2).contains(&mode) {
+                    return false;
+                }
+                if matches!(mode, 0 | 1) && captured == register {
+                    pending.push((node.a.child, index));
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some((pid, upvalue)) = pending.pop() {
+            if !seen.insert((pid, upvalue)) {
+                continue;
+            }
+            let Some(proto) = self.g.ctx.protos.get(&pid) else {
+                return false;
+            };
+            if proto.native || upvalue >= proto.nup {
+                return false;
+            }
+            let mut child = Function::new(0, pid, proto.clone(), vec![]);
+            if build(&self.g.ctx, &mut child).is_err() || annotate(&mut child).is_err() {
+                return false;
+            }
+            for node in child.nodes {
+                if node.kind == "SETUPVAL" && node.a.b == upvalue as i64 {
+                    return false;
+                }
+                for (index, &(mode, captured)) in node.a.caps.iter().enumerate() {
+                    if !(0..=2).contains(&mode) {
+                        return false;
+                    }
+                    if mode == 2 && captured == upvalue as i64 {
+                        pending.push((node.a.child, index));
+                    }
+                }
+            }
+        }
+        true
+    }
     fn rd(&mut self, n: usize, r: Reg) -> Result<usize> {
         let w = *self
             .f
@@ -513,6 +566,7 @@ impl<'a> Evaluator<'a> {
                     .collect();
                 let lim = rest
                     .iter()
+                    .chain(ops.iter())
                     .flat_map(|p| self.ps[*p].leaves.iter())
                     .max()
                     .copied()
@@ -556,8 +610,11 @@ impl<'a> Evaluator<'a> {
         if !ordered(&self.ps, ops) {
             let mut cand: Vec<_> = ops
                 .iter()
+                .chain(self.regs.values())
                 .copied()
                 .filter(|p| !self.ps[*p].leaves.is_empty())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
                 .collect();
             cand.sort_by_key(|p| *self.ps[*p].leaves.iter().min().unwrap());
             let mut k = 0;
@@ -571,6 +628,12 @@ impl<'a> Evaluator<'a> {
                     break;
                 }
                 k += 1;
+            }
+            if self.multi.is_some_and(|p| !ops.contains(&p)) {
+                return Err(err(format!(
+                    "pending multi value interrupted by statement in proto {}",
+                    self.f.pid
+                )));
             }
             for &p in &cand[..k] {
                 self.materialize(p)?;
@@ -622,7 +685,7 @@ impl<'a> Evaluator<'a> {
         let p = self.p(x, None, lv);
         if self.g.ctx.webs[w].uses.is_empty() {
             match self.ex(p).as_ref() {
-                Expr::Call { .. } => {
+                Expr::Call { .. } | Expr::OpenCall { .. } => {
                     self.settle(&[p], true, false)?;
                     self.stmts.push(Stmt::Call(self.ex(p)));
                 }
@@ -678,13 +741,16 @@ impl<'a> Evaluator<'a> {
                     self.set(id, a.a, e(Expr::Bool(a.b == 1)), vec![], false)?;
                 }
                 "LOADNIL" => self.set(id, a.a, nil(), vec![], false)?,
-                "GETIMPORT" => self.set(
-                    id,
-                    a.a,
-                    e(Expr::Imp(self.import_path(a.aux)?)),
-                    vec![],
-                    false,
-                )?,
+                "GETIMPORT" => {
+                    let seq = self.g.nseq();
+                    self.set(
+                        id,
+                        a.a,
+                        e(Expr::Imp(self.import_path(a.aux)?)),
+                        vec![seq],
+                        false,
+                    )?;
+                }
                 "MOVE" => {
                     let p = self.rd(id, a.b)?;
                     self.mark_materialized(self.f.def_web[&(id, a.a)]);
@@ -944,13 +1010,23 @@ impl<'a> Evaluator<'a> {
                         return Err(err("split method call"));
                     }
                     let rest = if method { &args[1..] } else { &args[..] };
-                    let ops: Vec<_> = std::iter::once(fp)
-                        .chain(rest.iter().copied())
-                        .chain(mp)
-                        .collect();
+                    let forward = self.forward_open_call(fp, rest, mp, method)?;
+                    let ops: Vec<_> = if forward {
+                        self.g.log.push(format!("semantic-boundary: late-open-call proto {} rec {}: variadic carrier adds a closure/call/frame; inherits environment at creation; caller-frame environment replacement and stack reflection are unproved", self.f.pid, n.rid));
+                        rest.iter()
+                            .copied()
+                            .chain(mp)
+                            .chain(std::iter::once(fp))
+                            .collect()
+                    } else {
+                        std::iter::once(fp)
+                            .chain(rest.iter().copied())
+                            .chain(mp)
+                            .collect()
+                    };
                     if a.c == 1 {
                         self.settle(&ops, true, false)?;
-                        let call = self.call(fp, rest, mp, method)?;
+                        let call = self.call(fp, rest, mp, method, a.c, forward)?;
                         self.stmts.push(Stmt::Call(call));
                     } else if a.c == 2 {
                         let w = self.f.def_web[&(id, a.a)];
@@ -958,19 +1034,19 @@ impl<'a> Evaluator<'a> {
                             self.settle(&ops, false, false)?;
                             let mut lv = self.leaves(&ops);
                             lv.push(self.g.nseq());
-                            let call = self.call(fp, rest, mp, method)?;
+                            let call = self.call(fp, rest, mp, method, a.c, forward)?;
                             let p = self.p(call, Some(w), lv);
                             self.regs.insert(a.a, p);
                         } else {
                             self.settle(&ops, true, false)?;
-                            let call = self.call(fp, rest, mp, method)?;
+                            let call = self.call(fp, rest, mp, method, a.c, forward)?;
                             self.declare(w, call);
                         }
                     } else if a.c == 0 {
                         self.settle(&ops, false, false)?;
                         let mut lv = self.leaves(&ops);
                         lv.push(self.g.nseq());
-                        let call = self.call(fp, rest, mp, method)?;
+                        let call = self.call(fp, rest, mp, method, a.c, forward)?;
                         let p = self.p(call, None, lv);
                         self.ps[p].kind = "multi";
                         self.multi = Some(p);
@@ -1004,7 +1080,7 @@ impl<'a> Evaluator<'a> {
                             self.settle(&ops, false, false)?;
                             let mut lv = self.leaves(&ops);
                             lv.push(self.g.nseq());
-                            let call = self.call(fp, rest, mp, method)?;
+                            let call = self.call(fp, rest, mp, method, a.c, forward)?;
                             let p = self.p(call, None, lv);
                             self.ps[p].kind = "multi3";
                             self.multi3 = Some(p);
@@ -1013,7 +1089,7 @@ impl<'a> Evaluator<'a> {
                                 || matches!(self.g.ctx.webs[ws[0]].kind, "param" | "loop"))
                         {
                             self.settle(&ops, true, false)?;
-                            let call = self.call(fp, rest, mp, method)?;
+                            let call = self.call(fp, rest, mp, method, a.c, forward)?;
                             self.declare(ws[0], call);
                         } else {
                             self.settle(&ops, true, false)?;
@@ -1037,7 +1113,7 @@ impl<'a> Evaluator<'a> {
                                     }
                                 })
                                 .collect();
-                            let call = self.call(fp, rest, mp, method)?;
+                            let call = self.call(fp, rest, mp, method, a.c, forward)?;
                             self.stmts.push(Stmt::LocalN(targets, call));
                         }
                     }
@@ -1070,19 +1146,19 @@ impl<'a> Evaluator<'a> {
                 }
                 "NEWCLOSURE" | "DUPCLOSURE" => {
                     let mut caps = vec![];
+                    let mut self_captures = vec![];
                     for (t, r) in a.caps {
                         if matches!(t, 0 | 1) {
                             let mut w = self.f.use_web[&(id, r)];
-                            if t == 0
-                                && (self.g.ctx.protos.get(&a.child).is_some_and(|p| p.native)
-                                    || self.g.ctx.webs[w]
-                                        .defs
-                                        .iter()
-                                        .any(|d| d.node.is_some_and(|n| n > id)))
-                            {
-                                let p = self.rd(id, r)?;
-                                self.settle(&[p], true, false)?;
-                                let snap = self.g.ctx.web("var", Some(self.f.id), self.f.pid);
+                            if t == 0 && !self.immutable_capture(w) {
+                                let value = if r == a.a {
+                                    None
+                                } else {
+                                    let p = self.rd(id, r)?;
+                                    self.settle(&[p], true, false)?;
+                                    Some(self.ex(p))
+                                };
+                                let snap = self.g.ctx.web("snapshot", Some(self.f.id), self.f.pid);
                                 let seq = self.g.nseq();
                                 self.g.ctx.webs[snap].defs.push(Def {
                                     id: self.f.nodes.len() + seq,
@@ -1090,7 +1166,10 @@ impl<'a> Evaluator<'a> {
                                     reg: r,
                                 });
                                 self.g.ctx.webs[snap].captured = true;
-                                self.declare(snap, self.ex(p));
+                                self.declare(snap, value.unwrap_or_else(nil));
+                                if r == a.a {
+                                    self_captures.push((snap, w));
+                                }
                                 w = snap;
                             }
                             caps.push(w);
@@ -1105,6 +1184,10 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                     self.set(id, a.a, e(Expr::Func { pid: a.child, caps }), vec![], false)?;
+                    // Self-captures copy the new closure after its destination register is assigned.
+                    for (snap, source) in self_captures {
+                        self.stmts.push(Stmt::Assign(var(snap), var(source)));
+                    }
                 }
                 "CLOSEUPVALS" => {}
                 "SETLIST" => {
@@ -1339,7 +1422,78 @@ impl<'a> Evaluator<'a> {
         };
         Ok((self.stmts, term))
     }
-    fn call(&self, fp: usize, args: &[usize], mp: Option<usize>, method: bool) -> Result<E> {
+    fn forward_open_call(
+        &self,
+        fp: usize,
+        args: &[usize],
+        mp: Option<usize>,
+        method: bool,
+    ) -> Result<bool> {
+        let Some(mp) = mp else { return Ok(false) };
+        let Some(first) = self.ps[mp].leaves.iter().min().copied() else {
+            return Ok(false);
+        };
+        let last = *self.ps[mp].leaves.iter().max().unwrap();
+        if method
+            || !matches!(self.ex(fp).as_ref(), Expr::Imp(_))
+            || !self.ps[fp]
+                .leaves
+                .iter()
+                .min()
+                .is_some_and(|seq| *seq > last)
+        {
+            return Ok(false);
+        }
+        fn frame_dependent(x: &E) -> bool {
+            matches!(x.as_ref(), Expr::Imp(path) if path.first().is_some_and(|s|
+                matches!(s.as_str(), "getfenv" | "setfenv" | "debug")))
+                || matches!(x.as_ref(), Expr::Global(s) if matches!(s.as_str(), "getfenv" | "setfenv" | "debug"))
+                || children(x).iter().any(frame_dependent)
+        }
+        if std::iter::once(fp)
+            .chain(args.iter().copied())
+            .chain(Some(mp))
+            .any(|p| frame_dependent(&self.ex(p)))
+        {
+            return Err(err(
+                "late open call uses a frame-dependent environment or reflection operation",
+            ));
+        }
+        if args.iter().any(|p| {
+            self.ps[*p].leaves.iter().any(|seq| *seq >= first)
+                || self.ps[*p].leaves.is_empty()
+                    && matches!(self.ex(*p).as_ref(), Expr::Var(w)
+                if self.g.ctx.webs[*w].captured || self.g.ctx.webs[*w].owner != Some(self.f.id))
+        }) || self
+            .regs
+            .values()
+            .any(|p| self.ps[*p].leaves.iter().any(|seq| *seq >= first))
+        {
+            return Err(err(
+                "late open call requires splitting an interleaved or mutable prefix value",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn call(
+        &self,
+        fp: usize,
+        args: &[usize],
+        mp: Option<usize>,
+        method: bool,
+        results: i64,
+        forward: bool,
+    ) -> Result<E> {
+        if forward {
+            let mp = mp.ok_or_else(|| err("late open call has no producer"))?;
+            return Ok(e(Expr::OpenCall {
+                func: self.ex(fp),
+                args: args.iter().map(|p| self.ex(*p)).collect(),
+                producer: self.ex(mp),
+                results,
+            }));
+        }
         let mut xs: Vec<_> = args.iter().map(|p| self.ex(*p)).collect();
         if let Some(mp) = mp {
             xs.push(multi(self.ex(mp)));
@@ -1865,7 +2019,7 @@ pub fn simplify(body: Body) -> Body {
                     std::mem::swap(&mut t, &mut el);
                 }
                 if t.is_empty() && el.is_empty() {
-                    if has_call(&c) {
+                    if !pure_cond(&c) {
                         out.push(Stmt::CallCond(c));
                     }
                     continue;
@@ -1905,7 +2059,7 @@ pub fn strip_cont(mut body: Body) -> Body {
                     body.push(Stmt::If(c, t, el));
                     return body;
                 }
-                if has_call(&c) {
+                if !pure_cond(&c) {
                     body.push(Stmt::CallCond(c));
                     return body;
                 }
@@ -1938,12 +2092,418 @@ pub fn strip_tail_return(mut body: Body) -> Body {
                     body.push(Stmt::If(c, t, el));
                     return body;
                 }
-                if has_call(&c) {
+                if !pure_cond(&c) {
                     body.push(Stmt::CallCond(c));
                     return body;
                 }
             }
             _ => return body,
         }
+    }
+}
+
+#[cfg(test)]
+mod output_effect_tests {
+    use super::*;
+
+    #[test]
+    fn empty_branches_preserve_observable_conditions() {
+        for condition in [
+            idx(var(0), Key::Str("value".into())),
+            bin("<", var(0), var(1)),
+            e(Expr::Len(var(0))),
+            e(Expr::Global("missing".into())),
+        ] {
+            assert_eq!(
+                simplify(vec![Stmt::If(condition.clone(), vec![], vec![])]),
+                vec![Stmt::CallCond(condition.clone())]
+            );
+            assert_eq!(
+                strip_cont(vec![Stmt::If(
+                    condition.clone(),
+                    vec![Stmt::Continue],
+                    vec![Stmt::Continue],
+                )]),
+                vec![Stmt::CallCond(condition.clone())]
+            );
+            assert_eq!(
+                strip_tail_return(vec![Stmt::If(
+                    condition.clone(),
+                    vec![Stmt::Return(vec![])],
+                    vec![Stmt::Return(vec![])],
+                )]),
+                vec![Stmt::CallCond(condition)]
+            );
+        }
+        assert!(simplify(vec![Stmt::If(var(0), vec![], vec![])]).is_empty());
+    }
+
+    #[test]
+    fn condition_purity_does_not_assume_metamethods_are_absent() {
+        assert!(!pure_cond(&idx(var(0), Key::Str("value".into()))));
+        assert!(!pure_cond(&bin("==", var(0), var(1))));
+        assert!(pure_cond(&not(bin("and", var(0), var(1)))));
+    }
+}
+
+#[cfg(test)]
+mod output_capture_regression_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn capture(x: &E) -> Option<WebId> {
+        if let Expr::Func { caps, .. } = x.as_ref() {
+            return caps.first().copied();
+        }
+        children(x).iter().find_map(capture)
+    }
+
+    #[test]
+    fn value_capture_snapshots_prior_conditional_definitions() {
+        for mode in [0, 1] {
+            let parent = Proto::parse(&json!({
+                "entry": 0, "np": 2, "nup": 0, "va": false,
+                "kids": [1], "consts": {}, "decoded": {
+                    "0": {"ins": [["MOVE", {"A": 2, "B": 0}]],
+                        "ctrl": null, "nxt": 1, "alt": 4294967295u64},
+                    "1": {"ins": [], "ctrl": ["JUMPIF", {"A": 2}],
+                        "nxt": 2, "alt": 4},
+                    "2": {"ins": [["CALL", {"A": 1, "B": 1, "C": 2}]],
+                        "ctrl": null, "nxt": 3, "alt": 4294967295u64},
+                    "3": {"ins": [["MOVE", {"A": 2, "B": 1}]],
+                        "ctrl": null, "nxt": 4, "alt": 4294967295u64},
+                    "4": {"kind": "NEWCLOSURE",
+                        "ins": [["NEWCLOSURE", {"A": 3, "rf": 0}]],
+                        "ctrl": null, "nxt": 5, "alt": 4294967295u64},
+                    "5": {"kind": "CAPTURE",
+                        "ins": [["CAPTURE", {"A": mode, "B": 2}]],
+                        "ctrl": null, "nxt": 6, "alt": 4294967295u64},
+                    "6": {"ins": [["CALL", {"A": 3, "B": 1, "C": 1}]],
+                        "ctrl": null, "nxt": 7, "alt": 4294967295u64},
+                    "7": {"ins": [], "ctrl": ["RETURN", {"A": 2, "B": 2}],
+                        "nxt": 4294967295u64, "alt": 4294967295u64}
+                }
+            }))
+            .unwrap();
+            let child = Proto::parse(&json!({
+                "entry": 0, "np": 0, "nup": 1, "va": false,
+                "kids": [], "consts": {}, "decoded": {
+                    "0": {"ins": [["LOADB", {"A": 0, "B": 0}],
+                        ["SETUPVAL", {"A": 0, "B": 0}]],
+                        "ctrl": ["RETURN", {"A": 0, "B": 1}],
+                        "nxt": 4294967295u64, "alt": 4294967295u64}
+                }
+            }))
+            .unwrap();
+            let mut generator = Generator::new(BTreeMap::from([(0, parent), (1, child)]));
+            let function = generator.run(0, vec![]).unwrap();
+            let site = function
+                .nodes
+                .iter()
+                .position(|n| n.kind == "NEWCLOSURE")
+                .unwrap();
+            let source = function.use_web[&(site, 2)];
+            assert!(generator.ctx.webs[source].defs.len() > 1);
+            let mut captured = None;
+            crate::post::walk_stmts(&function.body, &mut |statement| {
+                for head in crate::post::head_exprs(statement).unwrap_or_default() {
+                    captured = captured.or_else(|| capture(&head));
+                }
+            });
+            let captured = captured.expect("synthetic closure missing");
+            if mode == 0 {
+                assert_ne!(captured, source, "value capture must own its snapshot");
+                assert_eq!(generator.ctx.webs[captured].defs.len(), 1);
+            } else {
+                assert_eq!(
+                    captured, source,
+                    "reference capture must keep its source cell"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_definition_value_capture_isolates_child_writes() {
+        for mode in [0, 1, 2] {
+            let parent = Proto::parse(&json!({
+                "entry": 0, "np": 0, "nup": usize::from(mode == 2), "va": false,
+                "kids": [1], "consts": {}, "decoded": {
+                    "0": {"ins": [["LOADN", {"A": 0, "rf": 41}]],
+                        "ctrl": null, "nxt": 1, "alt": 4294967295u64},
+                    "1": {"ins": [["NEWCLOSURE", {"A": 1, "rf": 0}]],
+                        "ctrl": null, "nxt": 2, "alt": 4294967295u64},
+                    "2": {"kind": "CAPTURE", "ins": [["CAPTURE", {"A": mode, "B": 0}]],
+                        "ctrl": null, "nxt": 3, "alt": 4294967295u64},
+                    "3": {"ins": [["CALL", {"A": 1, "B": 1, "C": 1}]],
+                        "ctrl": null, "nxt": 4, "alt": 4294967295u64},
+                    "4": {"ins": [], "ctrl": ["RETURN", {"A": 0, "B": 2}],
+                        "nxt": 4294967295u64, "alt": 4294967295u64}
+                }
+            }))
+            .unwrap();
+            let child = Proto::parse(&json!({
+                "entry": 0, "np": 0, "nup": 1, "va": false,
+                "kids": [], "consts": {}, "decoded": {
+                    "0": {"ins": [["LOADN", {"A": 0, "rf": 99}],
+                        ["SETUPVAL", {"A": 0, "B": 0}]],
+                        "ctrl": ["RETURN", {"A": 0, "B": 1}],
+                        "nxt": 4294967295u64, "alt": 4294967295u64}
+                }
+            }))
+            .unwrap();
+            let mut generator = Generator::new(BTreeMap::from([(0, parent), (1, child)]));
+            let outer = generator.ctx.web("var", None, -1);
+            let function = generator
+                .run(0, if mode == 2 { vec![outer] } else { vec![] })
+                .unwrap();
+            let site = function
+                .nodes
+                .iter()
+                .position(|n| n.kind == "NEWCLOSURE")
+                .unwrap();
+            let source = if mode == 2 {
+                outer
+            } else {
+                function.use_web[&(site, 0)]
+            };
+            let captured = function
+                .body
+                .iter()
+                .flat_map(crate::post::head_exprs)
+                .flatten()
+                .find_map(|head| capture(&head))
+                .expect("synthetic closure missing");
+            if mode == 0 {
+                assert_eq!(generator.ctx.webs[source].defs.len(), 1);
+                assert_ne!(
+                    captured, source,
+                    "child writes must not change a value-capture source"
+                );
+            } else {
+                assert_eq!(
+                    captured, source,
+                    "reference and outer captures keep their cells"
+                );
+            }
+            let child = generator.run(1, vec![captured]).unwrap();
+            assert!(child
+                .body
+                .iter()
+                .any(|s| matches!(s, Stmt::Assign(target, _)
+                if matches!(target.as_ref(), Expr::Var(w) if *w == captured))));
+        }
+    }
+
+    #[test]
+    fn self_value_capture_copies_the_created_closure_into_its_own_cell() {
+        let parent = Proto::parse(&json!({
+            "entry": 0, "np": 0, "nup": 0, "va": false,
+            "kids": [1], "consts": {}, "decoded": {
+                "0": {"ins": [["NEWCLOSURE", {"A": 0, "rf": 0}]],
+                    "ctrl": null, "nxt": 1, "alt": 4294967295u64},
+                "1": {"kind": "CAPTURE", "ins": [["CAPTURE", {"A": 0, "B": 0}]],
+                    "ctrl": null, "nxt": 2, "alt": 4294967295u64},
+                "2": {"ins": [["CALL", {"A": 0, "B": 1, "C": 1}]],
+                    "ctrl": null, "nxt": 3, "alt": 4294967295u64},
+                "3": {"ins": [], "ctrl": ["RETURN", {"A": 0, "B": 2}],
+                    "nxt": 4294967295u64, "alt": 4294967295u64}
+            }
+        }))
+        .unwrap();
+        let child = Proto::parse(&json!({
+            "entry": 0, "np": 0, "nup": 1, "va": false,
+            "kids": [], "consts": {}, "decoded": {
+                "0": {"ins": [["LOADN", {"A": 0, "rf": 99}],
+                    ["SETUPVAL", {"A": 0, "B": 0}]],
+                    "ctrl": ["RETURN", {"A": 0, "B": 1}],
+                    "nxt": 4294967295u64, "alt": 4294967295u64}
+            }
+        }))
+        .unwrap();
+        let mut generator = Generator::new(BTreeMap::from([(0, parent), (1, child)]));
+        let function = generator.run(0, vec![]).unwrap();
+        let source = function.use_web[&(0, 0)];
+        let captured = function
+            .body
+            .iter()
+            .flat_map(crate::post::head_exprs)
+            .flatten()
+            .find_map(|head| capture(&head))
+            .expect("synthetic closure missing");
+        assert_ne!(captured, source);
+        let created = function
+            .body
+            .iter()
+            .position(|s| {
+                matches!(s, Stmt::Local(w, Some(x))
+            if *w == source && matches!(x.as_ref(), Expr::Func { .. }))
+            })
+            .unwrap();
+        let copied = function
+            .body
+            .iter()
+            .position(|s| {
+                matches!(s, Stmt::Assign(target, value)
+            if matches!(target.as_ref(), Expr::Var(w) if *w == captured)
+                && matches!(value.as_ref(), Expr::Var(w) if *w == source))
+            })
+            .unwrap();
+        assert!(created < copied);
+    }
+
+    fn capture_proto(np: usize, nup: usize, kids: Vec<i64>, code: Vec<serde_json::Value>) -> Proto {
+        let decoded: serde_json::Map<_, _> = code
+            .into_iter()
+            .enumerate()
+            .map(|(id, op)| {
+                let returning = op[0] == "RETURN";
+                (
+                    id.to_string(),
+                    json!({
+                        "kind": if op[0] == "CAPTURE" { "CAPTURE" } else { "" },
+                        "ins": if returning { vec![] } else { vec![op.clone()] },
+                        "ctrl": if returning { op } else { serde_json::Value::Null },
+                        "nxt": if returning { 4294967295u64 } else { id as u64 + 1 },
+                        "alt": 4294967295u64
+                    }),
+                )
+            })
+            .collect();
+        Proto::parse(&json!({"entry": 0, "np": np, "nup": nup, "va": false,
+            "kids": kids, "consts": {}, "decoded": decoded}))
+        .unwrap()
+    }
+
+    #[test]
+    fn value_capture_sharing_requires_readonly_descendants_and_siblings() {
+        for scenario in [
+            "read",
+            "write",
+            "nested-read",
+            "nested-write",
+            "nested-unknown",
+            "sibling-write",
+            "native",
+        ] {
+            let mut code = vec![
+                json!(["NEWCLOSURE", {"A": 1}]),
+                json!(["CAPTURE", {"B": 0}]),
+            ];
+            if scenario == "sibling-write" {
+                code.extend([
+                    json!(["NEWCLOSURE", {"A": 2, "rf": 1}]),
+                    json!(["CAPTURE", {"A": 1, "B": 0}]),
+                ]);
+            }
+            code.push(json!(["RETURN", {"A": 1, "B": 2}]));
+            let reader = capture_proto(
+                0,
+                1,
+                vec![],
+                vec![json!(["GETUPVAL", {}]), json!(["RETURN", {"B": 2}])],
+            );
+            let writer = capture_proto(
+                0,
+                1,
+                vec![],
+                vec![
+                    json!(["LOADN", {"rf": 99}]),
+                    json!(["SETUPVAL", {}]),
+                    json!(["RETURN", {"B": 1}]),
+                ],
+            );
+            let mut child = if scenario == "write" {
+                writer.clone()
+            } else {
+                reader.clone()
+            };
+            let mut protos = BTreeMap::new();
+            if scenario.starts_with("nested-") {
+                child = capture_proto(
+                    0,
+                    1,
+                    vec![2],
+                    vec![
+                        json!(["NEWCLOSURE", {}]),
+                        json!(["CAPTURE", {"A": if scenario == "nested-unknown" { 3 } else { 2 }}]),
+                        json!(["RETURN", {"B": 2}]),
+                    ],
+                );
+                protos.insert(
+                    2,
+                    if scenario == "nested-write" {
+                        writer.clone()
+                    } else {
+                        reader
+                    },
+                );
+            }
+            if scenario == "sibling-write" {
+                protos.insert(2, writer);
+            }
+            child.native = scenario == "native";
+            protos.insert(1, child);
+            protos.insert(
+                0,
+                capture_proto(
+                    1,
+                    0,
+                    if scenario == "sibling-write" {
+                        vec![1, 2]
+                    } else {
+                        vec![1]
+                    },
+                    code,
+                ),
+            );
+            let mut generator = Generator::new(protos);
+            let function = generator.run(0, vec![]).unwrap();
+            let source = function.use_web[&(0, 0)];
+            let captured = function
+                .body
+                .iter()
+                .flat_map(crate::post::head_exprs)
+                .flatten()
+                .find_map(|head| capture(&head))
+                .expect("synthetic closure missing");
+            assert_eq!(
+                captured == source,
+                matches!(scenario, "read" | "nested-read"),
+                "{scenario}"
+            );
+        }
+    }
+
+    #[test]
+    fn readonly_child_still_snapshots_a_reassigned_parent() {
+        let parent = capture_proto(
+            1,
+            0,
+            vec![1],
+            vec![
+                json!(["NEWCLOSURE", {"A": 1}]),
+                json!(["CAPTURE", {}]),
+                json!(["LOADN", {"rf": 99}]),
+                json!(["RETURN", {"A": 1, "B": 2}]),
+            ],
+        );
+        let child = capture_proto(
+            0,
+            1,
+            vec![],
+            vec![json!(["GETUPVAL", {}]), json!(["RETURN", {"B": 2}])],
+        );
+        let mut generator = Generator::new(BTreeMap::from([(0, parent), (1, child)]));
+        let function = generator.run(0, vec![]).unwrap();
+        let source = function.use_web[&(0, 0)];
+        let captured = function
+            .body
+            .iter()
+            .flat_map(crate::post::head_exprs)
+            .flatten()
+            .find_map(|head| capture(&head))
+            .expect("synthetic closure missing");
+        assert_ne!(captured, source);
     }
 }

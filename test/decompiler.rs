@@ -378,14 +378,25 @@ fn closure_lowering_equivalence() {
         .push(json!(["NOT",{"A":0,"B":0,"C":0,"rf":0,"aux":0}]));
     let bc =
         compile("local arg = ...\nlocal value = not arg\nreturn (function() return value end)()");
+    for proto in p["protos"].as_object().unwrap().values() {
+        ir::Proto::parse(proto).expect("closure fixture must be valid normalized IR");
+    }
     assert_eq!(
         fidelity::compare_for_source(&p, &bc, b"self-authored fixture").unwrap(),
         fidelity::compare(&p, &bc).unwrap()
     );
     let report = compare_scoped(&p, &bc, &[1]).unwrap();
     assert_eq!(report["differing"], json!([1]));
+    assert_eq!(report["semantic_equivalent"], json!([]), "{report}");
+    let unresolved = &report["semantic_unresolved"][0];
+    assert_eq!(unresolved["prototype"], 1, "{report}");
+    assert_eq!(unresolved["function"], 1, "{report}");
     assert_eq!(
-        report["semantic_equivalent"][0]["proofs"][0]["kind"], "closure-allocation",
+        unresolved["body_witness"]["kind"], "closure-allocation",
+        "{report}"
+    );
+    assert!(
+        unresolved["reason"].as_str().unwrap().contains("signature"),
         "{report}"
     );
     for variant in [
@@ -479,10 +490,19 @@ end"#;
         );
     }
     let bc = compile(chain);
+    ir::Proto::parse(&p["protos"]["0"]).expect("short-circuit fixture must be valid normalized IR");
     let report = compare_scoped(&p, &bc, &[0]).unwrap();
     assert_eq!(report["differing"], json!([0]));
+    assert_eq!(report["semantic_equivalent"], json!([]), "{report}");
+    let unresolved = &report["semantic_unresolved"][0];
+    assert_eq!(unresolved["prototype"], 0, "{report}");
+    assert_eq!(unresolved["function"], 0, "{report}");
     assert_eq!(
-        report["semantic_equivalent"][0]["proofs"][0]["kind"], "false-seed-short-circuit",
+        unresolved["body_witness"]["kind"], "false-seed-short-circuit",
+        "{report}"
+    );
+    assert!(
+        unresolved["reason"].as_str().unwrap().contains("signature"),
         "{report}"
     );
     for bad in [
@@ -736,7 +756,10 @@ fn dead_getters_stay_but_constants_and_copies_drop() {
         ],
         cs,
     );
-    re(r"(?m)^local _ = \w+\.Stock\[\w+\] or 0$", &output(&p));
+    re(
+        r"(?m)^do local _ = \w+\.Stock\[\w+\] or 0 end$",
+        &output(&p),
+    );
     let p = main_code(
         vec![
             op!("NEWTABLE"),
@@ -752,6 +775,51 @@ fn dead_getters_stay_but_constants_and_copies_drop() {
     );
     let text = output(&p);
     assert!(!text.contains("_ =") && !text.contains("= 7"));
+}
+#[test]
+fn discarded_short_circuit_keeps_getters_fallback_and_outer_underscore() {
+    let p = function(
+        vec![
+            op!("GETTABLEKS", A = 1, B = 0),
+            op!("GETTABLEKS", A = 3, B = 0, aux = 1),
+            op!("GETTABLE", A = 2, B = 3, C = 1),
+            op!("ORK", A = 2, B = 2, C = 2),
+            op!("GETIMPORT", A = 3, aux = imp(&[3])),
+            op!("MOVE", A = 4, B = 1),
+            op!("CALL", A = 3, B = 2, C = 1),
+            op!("GETIMPORT", aux = imp(&[4])),
+            op!("RETURN", B = 2),
+        ],
+        vec![s("Key"), s("Stock"), num(0), s("print"), s("_")],
+        1,
+    );
+    let text = output(&p);
+    let listing = compile(&text);
+    let functions = fidelity::parse_luau(&listing).unwrap();
+    let instructions = functions
+        .values()
+        .find(|lines| lines.iter().any(|line| line.contains("['Key']")))
+        .expect("getter function missing from compiled listing");
+    for (opcode, suffix) in [
+        ("GETTABLEKS ", "['Key']"),
+        ("GETTABLEKS ", "['Stock']"),
+        ("GETTABLE ", ""),
+        ("ORK ", "[0]"),
+    ] {
+        assert_eq!(
+            instructions
+                .iter()
+                .filter(|line| line.starts_with(opcode) && line.ends_with(suffix))
+                .count(),
+            1,
+            "{opcode}{suffix}\n{listing}"
+        );
+    }
+    let import = &instructions[instructions.len() - 2];
+    assert!(
+        import.starts_with("GETIMPORT ") && import.ends_with("[_]"),
+        "{listing}"
+    );
 }
 #[test]
 fn dead_fallback_in_reassigned_web() {
@@ -1117,6 +1185,264 @@ fn value_capture_snapshot_of_register_and_parameter() {
     );
 }
 #[test]
+fn value_capture_isolates_transitive_upvalue_writes() {
+    for (mode, expected) in [(0, "41\n"), (1, "99\n")] {
+        let p = program(vec![
+            proto(
+                vec![op!("NEWCLOSURE"), op!("RETURN", B = 2)],
+                vec![],
+                0,
+                0,
+                vec![1],
+            ),
+            proto(
+                vec![
+                    op!("LOADN", rf = 41),
+                    op!("NEWCLOSURE", A = 1),
+                    op!("CAPTURE", A = mode, B = 0),
+                    op!("CALL", A = 1, B = 1, C = 2),
+                    op!("CALL", A = 1, B = 1, C = 1),
+                    op!("RETURN", B = 2),
+                ],
+                vec![],
+                0,
+                0,
+                vec![2],
+            ),
+            proto(
+                vec![
+                    op!("NEWCLOSURE"),
+                    op!("CAPTURE", A = 2, B = 0),
+                    op!("RETURN", B = 2),
+                ],
+                vec![],
+                0,
+                1,
+                vec![3],
+            ),
+            proto(
+                vec![
+                    op!("LOADN", rf = 99),
+                    op!("SETUPVAL", A = 0, B = 0),
+                    op!("RETURN", B = 1),
+                ],
+                vec![],
+                0,
+                1,
+                vec![],
+            ),
+        ]);
+        let text = syntax_output(&p);
+        assert_eq!(
+            run(&format!(
+                "local factory=(function()\n{text}end)()\nprint(factory())"
+            )),
+            expected,
+            "capture mode {mode}\n{text}"
+        );
+    }
+}
+
+#[test]
+fn writable_value_captures_reuse_registers_below_local_limit() {
+    let mut code = vec![op!("NEWTABLE", A = 1)];
+    for value in 1..=205 {
+        code.extend([
+            op!("LOADN", rf = value),
+            op!("NEWCLOSURE", A = 2),
+            op!("CAPTURE", A = 0, B = 0),
+            op!("SETTABLEN", A = 2, B = 1, C = value - 1),
+        ]);
+    }
+    code.extend([op!("MOVE", A = 2, B = 0), op!("RETURN", A = 1, B = 3)]);
+    let p = program(vec![
+        proto(
+            vec![op!("NEWCLOSURE"), op!("RETURN", B = 2)],
+            vec![],
+            0,
+            0,
+            vec![1],
+        ),
+        proto(code, vec![], 0, 0, vec![2]),
+        proto(
+            vec![
+                op!("GETUPVAL", A = 1, B = 0),
+                op!("SETUPVAL", A = 0, B = 0),
+                op!("RETURN", A = 1, B = 2),
+            ],
+            vec![],
+            1,
+            1,
+            vec![],
+        ),
+    ]);
+    let text = syntax_output(&p);
+    let probe = format!(
+        "local factory=(function()\n{text}end)()\nlocal callbacks,parent=factory()\nassert(#callbacks==205)\nassert(callbacks[1](99)==1)\nassert(callbacks[1](100)==99)\nassert(callbacks[205](1)==205)\nassert(parent==205)\nprint('capture pressure passed')\n"
+    );
+    assert_eq!(run(&probe), "capture pressure passed\n");
+}
+
+#[test]
+fn a_snapshot_used_later_in_the_parent_keeps_its_scope() {
+    use gen::Generator;
+    use ir::*;
+    use printer::{Printer, Scope};
+
+    let mut generator = Generator::new(BTreeMap::new());
+    let snapshot = generator.ctx.web("snapshot", Some(0), 0);
+    generator.ctx.webs[snapshot].captured = true;
+    let result = generator.ctx.web("var", Some(0), 0);
+    let child = Proto::parse(&proto(
+        vec![op!("GETUPVAL"), op!("RETURN", B = 2)],
+        vec![],
+        0,
+        1,
+        vec![],
+    ))
+    .unwrap();
+    generator.ctx.protos.insert(1, child);
+    let mut printer = Printer::new(generator, Default::default(), Default::default(), false);
+    let body = vec![
+        Stmt::Local(snapshot, Some(nil())),
+        Stmt::Local(
+            result,
+            Some(e(Expr::Func {
+                pid: 1,
+                caps: vec![snapshot],
+            })),
+        ),
+        Stmt::Return(vec![var(result), var(snapshot)]),
+    ];
+    let lines = printer.block(&body, &Scope::new(None, false), "").unwrap();
+    assert!(!lines.iter().any(|line| line.trim() == "do"));
+}
+
+#[test]
+fn a_closed_self_capture_keeps_created_identity_and_private_write_cell() {
+    use gen::Generator;
+    use ir::*;
+    use printer::{Printer, Scope};
+
+    let mut generator = Generator::new(BTreeMap::new());
+    let snapshot = generator.ctx.web("snapshot", Some(0), 0);
+    generator.ctx.webs[snapshot].captured = true;
+    let result = generator.ctx.web("var", Some(0), 0);
+    let child = Proto::parse(&proto(
+        vec![
+            op!("GETUPVAL"),
+            op!("LOADN", A = 1, rf = 99),
+            op!("SETUPVAL", A = 1, B = 0),
+            op!("RETURN", B = 2),
+        ],
+        vec![],
+        0,
+        1,
+        vec![],
+    ))
+    .unwrap();
+    generator.ctx.protos.insert(1, child);
+    let mut printer = Printer::new(generator, Default::default(), Default::default(), false);
+    let body = vec![
+        Stmt::Local(snapshot, None),
+        Stmt::Local(
+            result,
+            Some(e(Expr::Func {
+                pid: 1,
+                caps: vec![snapshot],
+            })),
+        ),
+        Stmt::Assign(var(snapshot), var(result)),
+        Stmt::Return(vec![var(result)]),
+    ];
+    let lines = printer
+        .block(&body, &Scope::new(None, false), "\t")
+        .unwrap();
+    assert!(lines.iter().any(|line| line.trim() == "do"));
+    let fixture = format!("local function make()\n{}\nend\nlocal closure = make()\nassert(closure() == closure)\nassert(closure() == 99)\nassert(type(closure) == 'function')\nprint('self-ok')\n", lines.join("\n"));
+    assert_eq!(run(&fixture), "self-ok\n");
+}
+
+#[test]
+fn closed_loop_cells_remain_distinct_and_writable_after_creation() {
+    use gen::Generator;
+    use ir::*;
+    use printer::{Printer, Scope};
+
+    for native in [false, true] {
+        let mut generator = Generator::new(BTreeMap::new());
+        let table = generator.ctx.web("var", Some(0), 0);
+        let index = generator.ctx.web("loop", Some(0), 0);
+        let snapshot = generator.ctx.web("snapshot", Some(0), 0);
+        generator.ctx.webs[snapshot].captured = true;
+        let result = generator.ctx.web("var", Some(0), 0);
+        let mut child = proto(
+            vec![
+                op!("GETUPVAL", A = 1, B = 0),
+                op!("ADD", A = 1, B = 1, C = 0),
+                op!("SETUPVAL", A = 1, B = 0),
+                op!("RETURN", A = 1, B = 2),
+            ],
+            vec![],
+            1,
+            1,
+            vec![],
+        );
+        child["native"] = json!(native);
+        generator
+            .ctx
+            .protos
+            .insert(1, Proto::parse(&child).unwrap());
+        let mut printer = Printer::new(generator, Default::default(), Default::default(), false);
+        let body = vec![
+            Stmt::Local(table, Some(e(Expr::Table(Table::new(vec![]))))),
+            Stmt::For(
+                index,
+                number(1.0),
+                number(2.0),
+                number(1.0),
+                vec![
+                    Stmt::Local(snapshot, Some(var(index))),
+                    Stmt::Local(
+                        result,
+                        Some(e(Expr::Func {
+                            pid: 1,
+                            caps: vec![snapshot],
+                        })),
+                    ),
+                    Stmt::Assign(idx(var(table), Key::Expr(var(index))), var(result)),
+                ],
+            ),
+        ];
+        let scope = Scope::new(None, false);
+        let lines = printer.block(&body, &scope, "").unwrap();
+        let name = printer.name_of(table, &scope);
+        let adapter = if native {
+            r#"
+local __bg_native_tag = {}
+local function __bg_native_ref(get, set)
+    local value = setmetatable({}, {__index = function() return get() end, __newindex = function(_, _, v) set(v) end})
+    return {value, 1, nil, __bg_native_tag}
+end
+local function __bg_native_factory(id, captures)
+    assert(id == 1 and captures[0][4] == __bg_native_tag)
+    return function(delta)
+        local cell = captures[0][1]
+        cell[1] = cell[1] + delta
+        return cell[1]
+    end
+end
+"#
+        } else {
+            ""
+        };
+        let fixture = format!("{adapter}\n{}\nlocal first, second = {name}[1], {name}[2]\nassert(first(10) == 11)\nassert(second(10) == 12)\nassert(first(1) == 12)\nprint('cells-ok')\n", lines.join("\n"));
+        assert!(lines.iter().any(|line| line.trim() == "do"));
+        assert_eq!(run(&fixture), "cells-ok\n", "native={native}\n{fixture}");
+    }
+}
+
+#[test]
 fn dead_function_is_kept_and_discarded_condition_stays_a_condition() {
     let p = program(vec![
         proto(
@@ -1392,6 +1718,41 @@ fn equality_preserves_metamethod_argument_order() {
     }
 }
 #[test]
+fn identical_branch_targets_preserve_field_read_effects() {
+    let p = program(vec![
+        proto(
+            vec![op!("NEWCLOSURE"), op!("RETURN", B = 2)],
+            vec![],
+            0,
+            0,
+            vec![1],
+        ),
+        proto(
+            vec![
+                op!("GETTABLEKS", A = 1, B = 0, aux = 0),
+                jump!("JUMPIF", 2, A = 1),
+                op!("LOADN", A = 2, rf = 17),
+                op!("RETURN", A = 2, B = 2),
+            ],
+            vec![s("field")],
+            1,
+            0,
+            vec![],
+        ),
+    ]);
+    let text = syntax_output(&p);
+    for source in [
+        "return function(object) if object.field then end; return 17 end",
+        text.as_str(),
+    ] {
+        let probe = format!(
+            "local f=(function()\n{source}\nend)()\nlocal reads=0\nlocal fail=false\nlocal object=setmetatable({{}},{{__index=function(_,key)\n assert(key=='field')\n reads+=1\n if fail then error('field failure',0) end\n return true\nend}})\nassert(f(object)==17)\nfail=true\nlocal ok,message=pcall(f,object)\nprint(reads,not ok and message=='field failure')\n"
+        );
+        assert_eq!(run(&probe), "2\ttrue\n");
+    }
+}
+
+#[test]
 fn cached_field_in_merged_conditions_is_read_once() {
     let p = function(
         vec![
@@ -1574,11 +1935,8 @@ fn two_table_call_arguments_keep_creation_order() {
     for template in [false, true] {
         let text = output(&metatable_program(template));
         if template {
-            assert!(
-                text.contains("return setmetatable({}, {__index = function"),
-                "{text}"
-            );
-            assert!(!text.replace("local function", "").contains("local"));
+            re(r"(?m)^\tlocal \w+ = \{\}$", &text);
+            re(r"(?s)\bNEWTABLE R\d+.*\bDUPTABLE R\d+", &compile(&text));
         } else {
             re(r"(?m)^\tlocal \w+ = \{\}\n\tlocal \w+ = \{\}\n", &text);
             re(r"return setmetatable\(\w+, \w+\)", &text);
@@ -2792,6 +3150,150 @@ print(f())"#,
 }
 
 #[test]
+fn pending_import_precedes_an_observing_call_and_table_creation() {
+    let mut p = main_code(
+        vec![
+            op!("GETIMPORT", A = 0, aux = imp(&[0])),
+            op!("NEWTABLE", A = 1),
+            op!("GETVARARGS", A = 2, B = 2),
+            op!("CALL", A = 2, B = 1, C = 1),
+            op!("LOADK", A = 3, rf = 1),
+            op!("SETTABLE", A = 1, B = 0, C = 3),
+            op!("RETURN", B = 1),
+        ],
+        vec![s("_G"), s("packet")],
+    );
+    p["protos"]["0"]["va"] = json!(true);
+    let text = syntax_output(&p);
+    let listing = compile(&text);
+    let functions = fidelity::parse_luau(&listing).unwrap();
+    let instructions = &functions[&0];
+    let imported = instructions
+        .iter()
+        .position(|line| line.starts_with("GETIMPORT ") && line.ends_with("[_G]"))
+        .unwrap();
+    let allocated = instructions
+        .iter()
+        .position(|line| line.starts_with("NEWTABLE "))
+        .unwrap();
+    let observed = instructions
+        .iter()
+        .position(|line| line.starts_with("CALL ") || line.starts_with("CALLFB "))
+        .unwrap();
+    assert!(
+        imported < allocated && allocated < observed,
+        "{text}\n{listing}"
+    );
+    for source in [
+        "local saved=_G; local packet={}; local observe=...; observe(); saved.packet=packet",
+        text.as_str(),
+    ] {
+        let probe = format!(
+            r#"local base=getfenv()
+local function check(throwing)
+ local first,second,events={{}},{{}},{{}}
+ local current=first
+ local subject=assert(loadstring({}))
+ setfenv(subject,setmetatable({{}},{{__index=function(_,key)
+  if key=='_G' then
+   table.insert(events,'read')
+   if throwing then error('lookup failure',0) end
+   return current
+  end
+  return base[key]
+ end}}))
+ local ok=pcall(subject,function() table.insert(events,'call');current=second end)
+ return table.concat(events,','),first.packet~=nil,second.packet~=nil,ok
+end
+print(check(false))
+local events,_,_,ok=check(true)
+print('error',events,ok)
+"#,
+            decomp::lua_str(source.as_bytes())
+        );
+        assert_eq!(
+            run(&probe),
+            "read,call\ttrue\tfalse\ttrue\nerror\tread\tfalse\n",
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn open_results_survive_a_late_import_with_a_fixed_argument_prefix() {
+    let mut p = main_code(
+        vec![
+            op!("LOADN", A = 1, rf = 17),
+            op!("GETVARARGS", A = 2, B = 2),
+            op!("CALL", A = 2, B = 1, C = 0),
+            op!("GETIMPORT", A = 0, aux = imp(&[0])),
+            op!("CALL", A = 0, B = 0, C = 0),
+            op!("RETURN", A = 0, B = 0),
+        ],
+        vec![s("consume")],
+    );
+    p["protos"]["0"]["va"] = json!(true);
+    let text = syntax_output(&p);
+    for source in [
+        "local first=17; local producer=...; local function forward(...) return consume(first,...) end; return forward(producer())",
+        text.as_str(),
+    ] {
+        for (producer_body, argument_count, tail_checks) in [
+            ("return", 1, ""),
+            ("return nil", 2, "assert(select(2,...)==nil)"),
+            (
+                "return false,nil,41,nil",
+                5,
+                "assert(select(2,...)==false and select(3,...)==nil and select(4,...)==41 and select(5,...)==nil)",
+            ),
+        ] {
+            let probe = format!(
+                r#"local base=getfenv()
+for _,mode in {{'normal','producer-error','lookup-error'}} do
+ local events={{}}
+ local function consumer(...)
+  table.insert(events,'consume')
+  assert(select('#',...)=={argument_count} and select(1,...)==17)
+  {tail_checks}
+  return select('#',...),nil,99,nil
+ end
+ local subject=assert(loadstring({}))
+ setfenv(subject,setmetatable({{}},{{__index=function(_,key)
+  if key=='consume' then
+   table.insert(events,'read')
+   if mode=='lookup-error' then error('lookup failure',0) end
+   return consumer
+  end
+  return base[key]
+ end}}))
+ local returned=table.pack(pcall(subject,function()
+  table.insert(events,'produce')
+  if mode=='producer-error' then error('producer failure',0) end
+  {producer_body}
+ end))
+ if mode=='normal' then
+  assert(returned.n==5 and returned[1]==true and returned[2]=={argument_count})
+  assert(returned[3]==nil and returned[4]==99 and returned[5]==nil)
+  print(table.concat(events,','),returned.n-1)
+ else
+  assert(returned.n==2 and returned[1]==false)
+  assert(returned[2]==(if mode=='producer-error' then 'producer failure' else 'lookup failure'))
+  print(table.concat(events,','),returned[1])
+ end
+end
+"#,
+                decomp::lua_str(source.as_bytes())
+            );
+            assert_eq!(
+                run(&probe),
+                "produce,read,consume\t4\nproduce\tfalse\nproduce,read\tfalse\n",
+                "producer={producer_body}\n{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn global_underscore_is_not_shadowed_by_discarded_call_results() {
     let p = main_code(
         vec![
@@ -3188,4 +3690,73 @@ fn mapped_names_sibling_scopes_and_clone_hints_do_not_collide() {
     let text = print_body(g, body);
     assert!(text.contains("local makeClone = make:Clone()"), "{text}");
     assert_eq!(run(&format!("local function make()return {{Clone=function()return 9 end}}end\nlocal flag=true\n{text}" )).lines().last().unwrap().split('\t').next_back(),Some("9"));
+}
+
+#[test]
+fn late_import_open_consumer_keeps_the_instruction_result_count() {
+    for (results, expected) in [(0, 4), (1, 0), (2, 1), (4, 3), (6, 5)] {
+        let returns = if results == 0 {
+            op!("RETURN", A = 2, B = 0)
+        } else if results == 1 {
+            op!("RETURN", B = 1)
+        } else {
+            op!("RETURN", A = 2, B = results)
+        };
+        let p = program(vec![
+            proto(
+                vec![op!("NEWCLOSURE"), op!("RETURN", B = 2)],
+                vec![],
+                0,
+                0,
+                vec![1],
+            ),
+            proto(
+                vec![
+                    op!("MOVE", A = 3, B = 1),
+                    op!("MOVE", A = 4, B = 0),
+                    op!("CALL", A = 4, B = 1, C = 0),
+                    op!("GETIMPORT", A = 2, aux = imp(&[0, 1])),
+                    op!("CALL", A = 2, B = 0, C = results),
+                    returns,
+                ],
+                vec![s("env"), s("consume")],
+                2,
+                0,
+                vec![],
+            ),
+        ]);
+        let rendered = render::render(&p, None, false).unwrap();
+        assert_eq!(rendered["open_result_continuations"], json!(1));
+        assert!(!rendered["semantic_boundaries"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let text = rendered["text"].as_str().unwrap();
+        let probe = format!(
+            r#"
+local log={{}}
+env=setmetatable({{}}, {{__index=function(_,key)
+    assert(key=='consume');log[#log+1]='read'
+    return function(prefix,...)
+        assert(prefix==17 and select('#',...)==3)
+        assert((...)==nil);log[#log+1]='consume'
+        return nil,false,41,nil
+    end
+end}})
+local factory=(function()
+{text}
+end)()
+local out=table.pack(factory(function() log[#log+1]='produce';return nil,2,nil end,17))
+assert(out.n=={expected})
+assert(table.concat(log,',')=='produce,read,consume')
+if out.n>0 then assert(out[1]==nil) end
+if out.n>1 then assert(out[2]==false) end
+if out.n>2 then assert(out[3]==41) end
+if out.n>3 then assert(out[4]==nil) end
+if out.n>4 then assert(out[5]==nil) end
+print('count-ok')
+"#
+        );
+        assert_eq!(run(&probe), "count-ok\n");
+    }
 }

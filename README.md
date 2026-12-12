@@ -114,6 +114,23 @@ cargo test --locked -j 1 --all-targets -- --test-threads=1
 
 The `recover_baconboss` Cargo example includes `compare-saved` for checking saved compiler output offline. In the recorded sample, 216 of 222 functions matched exactly and two matched after reordering. Four (`177`, `216`, `220`, `221`) remain unverified as whole functions. One region inside `216` matched for 65,536 modeled outcomes; that does not establish a match for the whole function. Protection checks were retained and the application was not run. See [the verification report](test/verification/artifact-verification.json) for the evidence and recorded Rust test results.
 
+For an existing, fully decoded `program.json`, `render-saved` renders and compiles
+the saved instructions without invoking the original loader or readers:
+
+```powershell
+cargo run --locked -j 1 --example recover_baconboss -- render-saved .\program.json .\saved-render
+```
+
+Use a new output directory. The command saves `recovered.lua`, `compile.json` and
+the strict `fidelity.json` comparison, including unresolved functions. Saved native
+bodies require their prelude and receive `native-evidence.json` instead of a
+VM-record comparison. Compilation does not establish runtime equivalence.
+
+Keeping a callee lookup after an open-returning call may require a vararg helper.
+Reports count these helpers and retain their added functions and calls in the
+strict comparison. Caller environment replacement and stack inspection remain
+unverified when a helper is used.
+
 ## Download verification
 
 Compare `Get-FileHash .\bacon-guard-batch-2026-12-11.zip -Algorithm SHA256` with

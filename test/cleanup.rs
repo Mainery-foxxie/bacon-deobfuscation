@@ -645,8 +645,8 @@ end)()"#;
 
 #[test]
 fn dynamic_chains_cover_middle_arms_unwrapping_shadowing_exits_and_idempotence() {
-    let yes = CLOCKS[2].0;
-    let no = CLOCKS[6].0;
+    let yes = "not (false or nil)";
+    let no = "false and nil";
     for (src,want) in [
         (format!("if {yes} then\n\tprint(1)\n\tprint(2)\nelseif {no} then\n\terror('dead',0)\nend\nprint(3)\n"),"print(1)\nprint(2)\nprint(3)\n".to_owned()),
         (format!("if {yes} then\n\tx=1\nelse\n\tlocal items={{}}\n\titems[1]='UNREACHABLE'\nend\n"),"x=1\n".into()),
@@ -1904,16 +1904,33 @@ end)()"#;
     let (out, stats) = dynamic_clean(source);
     assert_eq!(
         out,
-        "local function f()\n print('real')\n local x=nil\n return x\nend\nf()\n"
+        source.replace("(function()\n  return nil\n end)()", "nil")
     );
     assert_eq!(
         stats,
-        json!({"strings":0,"numbers":0,"values":1,"checks":1,"arms":1,"statements":0,"states":0})
+        json!({"strings":0,"numbers":0,"values":1,"checks":0,"arms":0,"statements":0,"states":0})
     );
-    assert!(!out.contains("junk"));
-    assert_eq!(stats["checks"], 1);
+    assert!(out.contains("os.clock()") && out.contains("junk"));
+    assert_eq!(stats["checks"], 0);
     assert_eq!(stats["values"], 1);
     assert_eq!(run(&out), b"real\n");
+    for (clock, expected) in [
+        (
+            "print('clock');return 0.5",
+            b"clock\nreal\ntrue\n".as_slice(),
+        ),
+        (
+            "print('clock');error('clock failure',0)",
+            b"clock\nfalse\n".as_slice(),
+        ),
+    ] {
+        for text in [source, out.as_str()] {
+            assert_eq!(
+                run(&format!("getfenv().os={{clock=function() {clock} end}}\nlocal ok=pcall(function()\n{text}\nend)\nprint(ok)\n")),
+                expected
+            );
+        }
+    }
     let ordinary="local applicationConstant=17\nlocal function unusedApplicationFunction() return applicationConstant end\nreturn 2\n";
     assert_eq!(dynamic_clean(ordinary).0, ordinary);
     assert_eq!(static_clean(ordinary).0, ordinary);
@@ -2060,8 +2077,7 @@ fn mixed_static_passes_and_dynamic_string_counts_are_idempotent() {
     assert_eq!(again, out);
     assert!(no_stats(&counts));
     let (out, stats) = dynamic_clean(&format!(
-        "if {} then\n print({INLINE})\nelseif {} then\n error('unreachable',0)\nend\n",
-        CLOCKS[2].0, CLOCKS[6].0
+        "if not (false or nil) then\n print({INLINE})\nelseif false and nil then\n error('unreachable',0)\nend\n"
     ));
     assert_eq!(out, "print(\"HI\")\n");
     assert_eq!(stats["strings"], 1);

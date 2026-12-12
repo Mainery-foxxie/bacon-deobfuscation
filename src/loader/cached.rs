@@ -1,6 +1,21 @@
 //! Numeric VMs whose interpreter and reader initializer are sibling functions.
 use super::*;
 
+fn dispatch_loop(node: &Value) -> bool {
+    if matches!(ty(node), "AstStatWhile" | "AstStatRepeat") {
+        return true;
+    }
+    ty(node) == "AstStatFor"
+        && const_num(&node["from"]) == Some(1.0)
+        && const_num(&node["to"])
+            .and_then(int)
+            .is_some_and(|limit| limit > 0)
+        && (node["step"].is_null() || const_num(&node["step"]) == Some(1.0))
+        && !walk(&node["body"])
+            .into_iter()
+            .any(|(n, _)| loc_of(n).map(lkey) == Some(lkey(&node["var"])))
+}
+
 pub(super) fn find(root: &Value) -> Option<&Value> {
     let mut found = vec![];
     for (f, _) in walk(root) {
@@ -8,7 +23,7 @@ pub(super) fn find(root: &Value) -> Option<&Value> {
             continue;
         }
         if walk(&f["body"]).into_iter().any(|(n, _)| {
-            matches!(ty(n), "AstStatWhile" | "AstStatRepeat")
+            dispatch_loop(n)
                 && body(n).windows(4).any(|w| {
                     ty(&w[0]) == "AstStatLocal"
                         && array(&w[0]["vars"]).len() == 2
@@ -128,6 +143,93 @@ fn native_bodies(a: &mut Analyzer<'_>) -> Result<()> {
     Ok(())
 }
 
+fn state_deltas(a: &mut Analyzer<'_>) -> Result<()> {
+    let role_pair = |n: &Value, op: &str, left: &str, right: &str| {
+        let n = unparen(n);
+        ty(n) == "AstExprBinary"
+            && n["op"] == op
+            && ((a.role(&n["left"]) == Some(left) && a.role(&n["right"]) == Some(right))
+                || (a.role(&n["left"]) == Some(right) && a.role(&n["right"]) == Some(left)))
+    };
+    let delta = |n: &Value| -> Option<i64> {
+        let n = unparen(n);
+        let function = unparen(&n["func"]);
+        if ty(n) != "AstExprCall"
+            || !is_in(function, "bxor")
+            || function["expr"]["global"] != "bit32"
+            || array(&n["args"]).len() != 2
+            || a.role(first(&n["args"])) != Some("STATE")
+        {
+            return None;
+        }
+        let mut field = unparen(nth(&n["args"], 1));
+        if ty(field) == "AstExprBinary"
+            && field["op"] == "Or"
+            && const_num(&field["right"]) == Some(0.0)
+        {
+            field = unparen(&field["left"]);
+        }
+        numeric_member(field, a.local("REC")).filter(|slot| *slot > 10)
+    };
+    let mut pairs = BTreeSet::new();
+    for (statement, _) in walk(a.loop_node) {
+        if ty(statement) != "AstStatAssign"
+            || array(&statement["vars"]).len() != 1
+            || array(&statement["values"]).len() != 1
+            || a.role(first(&statement["vars"])) != Some("STATE")
+        {
+            continue;
+        }
+        let mut value = unparen(first(&statement["values"]));
+        while ty(value) == "AstExprIfElse" {
+            let n = value;
+            value = unparen(&n["falseExpr"]);
+            let condition = unparen(&n["condition"]);
+            if ty(condition) != "AstExprBinary" || condition["op"] != "And" {
+                continue;
+            }
+            let terms = [unparen(&condition["left"]), unparen(&condition["right"])];
+            let valid_alt = |term: &Value| {
+                ty(term) == "AstExprBinary"
+                    && term["op"] == "CompareNe"
+                    && ((a.role(&term["left"]) == Some("ALT")
+                        && const_num(&term["right"]) == Some(4294967295.0))
+                        || (a.role(&term["right"]) == Some("ALT")
+                            && const_num(&term["left"]) == Some(4294967295.0)))
+            };
+            if !terms.iter().any(|term| valid_alt(term))
+                || !terms
+                    .iter()
+                    .any(|term| role_pair(term, "CompareEq", "NXT", "ALT"))
+            {
+                continue;
+            }
+            let next = delta(&n["falseExpr"])
+                .ok_or_else(|| err("cached frame: unsupported next-state delta"))?;
+            let alt = delta(&n["trueExpr"])
+                .ok_or_else(|| err("cached frame: unsupported alternate-state delta"))?;
+            if next == alt
+                || [next, alt].iter().any(|slot| {
+                    Some(*slot) == a.out["sem_index"].as_i64()
+                        || Some(*slot) == a.out["part_base"].as_i64()
+                })
+            {
+                return Err(err("cached frame: overlapping state delta fields"));
+            }
+            pairs.insert((next, alt));
+        }
+    }
+    if pairs.len() != 1 {
+        return Err(err(
+            "cached frame: no unique next/alternate state delta fields",
+        ));
+    }
+    let (next, alt) = *pairs.first().unwrap();
+    a.field("next_state_delta", next);
+    a.field("alt_state_delta", alt);
+    Ok(())
+}
+
 pub(super) fn analyze<'a>(mut a: Analyzer<'a>, frame: &'a Value) -> Result<Value> {
     let module = a
         .enclosing(frame)
@@ -180,9 +282,7 @@ pub(super) fn analyze<'a>(mut a: Analyzer<'a>, frame: &'a Value) -> Result<Value
 
     let mut loops = vec![];
     for (n, _) in walk(&frame["body"]) {
-        if a.enclosing(n).is_none_or(|f| !same(f, frame))
-            || !matches!(ty(n), "AstStatWhile" | "AstStatRepeat")
-        {
+        if a.enclosing(n).is_none_or(|f| !same(f, frame)) || !dispatch_loop(n) {
             continue;
         }
         for w in body(n).windows(4) {
@@ -587,100 +687,33 @@ pub(super) fn analyze<'a>(mut a: Analyzer<'a>, frame: &'a Value) -> Result<Value
         }
     }
     let lb = body(loop_node);
-    let ded = lb
+    a.record_dispatch(loop_node)?;
+    let guards = lb
         .iter()
-        .find(|s| {
+        .filter(|s| {
             ty(s) == "AstStatIf"
-                && walk(&s["condition"])
-                    .into_iter()
-                    .any(|(n, _)| numeric_member(n, a.local("REC")) == Some(11))
-        })
-        .ok_or_else(|| err("cached frame: fused dispatch"))?;
-    for (n, _) in walk(ded) {
-        if ty(n) == "AstStatLocal"
-            && array(&n["vars"]).len() == 1
-            && numeric_member(first(&n["values"]), a.local("REC")) == Some(27)
-        {
-            a.set(first(&n["vars"]), "SEM")?;
-            a.out["sem_index"] = json!(27);
-            break;
-        }
-    }
-    let mut sem_tables = vec![];
-    for (n, _) in walk(ded) {
-        let value = unparen(first(&n["values"]));
-        if ty(n) == "AstStatLocal"
-            && ty(value) == "AstExprIndexExpr"
-            && a.role(&value["index"]) == Some("SEM")
-        {
-            sem_tables.push((
-                first(&n["vars"]),
-                loc_of(&value["expr"]).ok_or_else(|| err("cached frame: handler table"))?,
-            ));
-        }
-    }
-    if sem_tables.len() != 6 {
-        return Err(err("cached frame: dedicated dispatch table count"));
-    }
-    for ((local, table), role) in sem_tables.iter().zip(["D5", "P1", "D3", "D2", "D4", "D1"]) {
-        a.set(table, role)?;
-        let rv = if role == "P1" {
-            "PATV".into()
-        } else {
-            format!("{role}V")
-        };
-        a.set(local, &rv)?;
-        let branch = walk(ded)
-            .into_iter()
-            .find_map(|(s, _)| {
-                if ty(s) != "AstStatIf" {
-                    return None;
-                }
-                let c = unparen(&s["condition"]);
-                if !walk(c)
-                    .into_iter()
-                    .any(|(q, _)| loc_of(q).map(lkey) == Some(lkey(local)))
-                {
-                    return None;
-                }
-                let branch = if nil_eq(c).is_some() {
-                    &s["elsebody"]
-                } else {
-                    &s["thenbody"]
-                };
-                let used = if role == "P1" {
-                    walk(branch).into_iter().any(|(n, _)| {
-                        ty(n) == "AstStatFor"
-                            && walk(&n["to"])
-                                .into_iter()
-                                .any(|(n, _)| loc_of(n).map(lkey) == Some(lkey(local)))
-                    })
-                } else {
-                    walk(branch).into_iter().any(|(n, _)| {
-                        ty(n) == "AstExprCall" && loc_of(&n["func"]).map(lkey) == Some(lkey(local))
-                    })
-                };
-                (ty(branch) == "AstStatBlock" && used).then_some(branch)
-            })
-            .ok_or_else(|| err(format!("cached frame: handler branch {role}")))?;
-        a.branches
-            .insert(if role == "P1" { "PAT".into() } else { rv }, branch);
-        if matches!(role, "D5" | "P1") {
-            let fallback = walk(ded)
-                .into_iter()
-                .find_map(|(n, _)| {
-                    let v = unparen(first(&n["values"]));
-                    (ty(n) == "AstStatAssign"
-                        && loc_of(first(&n["vars"])).map(lkey) == Some(lkey(local))
-                        && ty(v) == "AstExprIndexExpr")
-                        .then_some(v)
+                && walk(s).iter().any(|(n, _)| {
+                    ty(n) == "AstStatLocal"
+                        && array(&n["vars"])
+                            .iter()
+                            .any(|v| lkey(v) == lkey(a.local("SEM")))
                 })
-                .ok_or_else(|| err("cached frame: scoped handler table"))?;
-            a.set(
-                loc_of(&fallback["expr"]).unwrap(),
-                if role == "D5" { "D6" } else { "P2" },
-            )?;
-        }
+        })
+        .collect::<Vec<_>>();
+    let [ded] = guards.as_slice() else {
+        return Err(err("cached frame: no unique fused dispatch guard"));
+    };
+    let fields = walk(&ded["condition"])
+        .into_iter()
+        .filter_map(|(n, _)| numeric_member(n, a.local("REC")))
+        .collect::<BTreeSet<_>>();
+    if fields.len() != 1 || fields.first().copied() != a.out["part_base"].as_i64() {
+        return Err(err(
+            "cached frame: fused dispatch guard does not match the part base",
+        ));
+    }
+    if stateful {
+        state_deltas(&mut a)?;
     }
     let dispatch =
         lb.iter()
@@ -819,4 +852,722 @@ pub(super) fn analyze<'a>(mut a: Analyzer<'a>, frame: &'a Value) -> Result<Value
     }
     a.out["reader_init"] = init.clone();
     Ok(a.out)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    // Parser input only: these self-authored handlers and readers are never executed.
+    fn fixture(sem: i64, base: i64, reorder: bool) -> String {
+        let declarations = [
+            "local statement=statements[sem]",
+            "local pattern=patterns[sem]",
+            "local topcall=tops[sem]",
+            "local envcall=envtops[sem]",
+            "local edgecall=edges[sem]",
+            "local retcall=returns[sem]",
+        ];
+        let order = if reorder {
+            [5, 3, 0, 4, 1, 2]
+        } else {
+            [0, 1, 2, 3, 4, 5]
+        };
+        let source = r##"
+return function(image,env)
+ local protos={}
+ local id=0
+ local xor=7
+ local readers={}
+ local statements,scopedstatements,patterns,scopedpatterns,tops,envtops,edges,returns={},{},{},{},{},{},{},{}
+ local simpleset={}
+ local handlers={[1]=function() end}
+ local function simple(op,A,B,C,RF,HF,AUX,regs,kget,env,up,imp) local fn=handlers[op];fn() end
+ local function mix(A,B,C,RF,HF,AUX) return A end
+ local function metadata(p) p[56]=bit32.band(bit32.rshift(p[30],1),3) end
+ local function init(p)
+  metadata(p)
+  local kget,fused,cap,control,reader
+  kget=function(key) local cached=p[41][key];local data=p[42][key];return cached end
+  p[1]=kget
+  fused=function(r)
+   if p[5]==0 then return r[3],r[4],r[5],r[6],r[7],r[8]
+   elseif p[5]==1 then return r[3],r[4],r[5],r[6],r[7],r[8]
+   elseif p[5]==2 then return r[3],r[4],r[5],r[6],r[7],r[8]
+   elseif p[5]==3 then return r[3],r[4],r[5],r[6],r[7],r[8] end
+  end
+  p[2]=fused
+  cap=function(r)
+   if p[5]==0 then return r[2],r[3],r[4],r[5]
+   elseif p[5]==1 then return r[2],r[3],r[4],r[5]
+   elseif p[5]==2 then return r[2],r[3],r[4],r[5]
+   elseif p[5]==3 then return r[2],r[3],r[4],r[5] end
+  end
+  p[3]=cap
+  control=function(op,ef,A,B,C,RF,HF,AUX,nxt,alt,top,rec,regs,up,env,varargs,nvar)
+   local child=p[47][RF]
+   for i=0,child[48]-1 do end
+   if op==1 then return nxt,top end
+  end
+  p[4]=control
+  reader=function(key) local cached=p[45][key];local data=p[46][key];return cached end
+  readers[p]=reader
+  local profile=p[49]
+  profile={p[30]%4,p[31]%4,p[32]%4}
+ end
+ local function frame(p,up,...)
+  local kget=p[1]
+  local fused=p[2]
+  local cap=p[3]
+  local control=p[4]
+  local imp=p[6]
+  local regs=p[50] or table.create(p[51])
+  local top=-1
+  local shift=p[52] or 0
+  local reader=readers[p]
+  local pc=p[53]
+  local profile=p[49]
+  local offset=p[57]*256
+  local varargs={...}
+  local nvar=0
+  if p[54] then nvar=select("#",...)-p[55];local first=select(p[55]+1,...) end
+  while true do
+   local rec,clr
+   if pc then rec,clr=reader(pc) end
+   local op,ef,A,B,C,RF,HF,AUX,nxt,alt
+   if p[5]==0 then op,ef,A,B,C,RF,HF,AUX,nxt,alt=rec[1],rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9],rec[10]
+   elseif p[5]==1 then op,ef,A,B,C,RF,HF,AUX,nxt,alt=rec[1],rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9],rec[10]
+   elseif p[5]==2 then op,ef,A,B,C,RF,HF,AUX,nxt,alt=rec[1],rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9],rec[10]
+   elseif p[5]==3 then op,ef,A,B,C,RF,HF,AUX,nxt,alt=rec[1],rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9],rec[10] end
+   local used=false
+   if rec[@BASE@]~=nil then
+    local sem=rec[@SEM@]
+    @DECLARATIONS@
+    if statement==nil then statement=scopedstatements[sem+offset] end
+    if pattern==nil then pattern=scopedpatterns[sem+offset] end
+    if statement~=nil then statement(rec,regs,kget,imp,env,up,fused);used=true
+    elseif pattern~=nil then
+     for i=1,#pattern do
+      local part=rec[@OFFSET@+i]
+      local A,B,C,RF,HF,AUX=fused(part)
+      local op=bit32.bxor(string.byte(pattern,i),xor)
+      simple(op,A,B,C,RF,HF,AUX,regs,kget,env,up,imp)
+     end
+     used=true
+    elseif topcall~=nil then top=topcall(rec,regs,kget,fused,top);used=true
+    elseif envcall~=nil then top=envcall(rec,regs,kget,imp,env,up,fused,top);used=true
+    elseif edgecall~=nil then nxt,top=edgecall(rec,regs,kget,imp,env,up,fused,nxt,alt,top);used=true
+    elseif retcall~=nil then return retcall(rec,regs,fused,top,clr) end
+   end
+   if used then
+   elseif op==90 then nxt=bit32.bxor(nxt,mix(A,B,C,RF,HF,AUX))
+   elseif op==80 or op==81 then if op==80 then regs[A]=B elseif op==81 then regs[A]=C end
+   elseif simpleset[op]~=nil then simple(op,A,B,C,RF,HF,AUX,regs,kget,env,up,imp)
+   else nxt,top=control(op,ef,A,B,C,RF,HF,AUX,nxt,alt,top,rec,regs,up,env,varargs,nvar) end
+  end
+ end
+ local function make(p,up) init(p);return function(...) return frame(p,up,...) end end
+ local main=protos[id]
+ return make(main,{})
+end
+"##;
+        source
+            .replace("@SEM@", &sem.to_string())
+            .replace("@BASE@", &base.to_string())
+            .replace("@OFFSET@", &(base - 1).to_string())
+            .replace("@DECLARATIONS@", &order.map(|i| declarations[i]).join("\n"))
+    }
+
+    fn roles(layout: &Value) {
+        for (role, name) in [
+            ("D1", "returns"),
+            ("D2", "envtops"),
+            ("D3", "tops"),
+            ("D4", "edges"),
+            ("D5", "statements"),
+            ("D6", "scopedstatements"),
+            ("P1", "patterns"),
+            ("P2", "scopedpatterns"),
+        ] {
+            assert_eq!(layout["role_local"][role]["name"], name, "{role}");
+        }
+    }
+
+    fn stateful_fixture(next_delta: i64, alt_delta: i64) -> String {
+        let mut source = fixture(27, 11, false);
+        let start = source.find("   if p[5]==0 then op,").unwrap();
+        let end = start + source[start..].find(" end\n").unwrap() + " end\n".len();
+        source.replace_range(start..end, "   op,ef,A,B,C,RF,HF,AUX,nxt,alt=rec[1],rec[2],bit32.bxor(rec[3],p[60],bit32.band(state,255)),rec[4],rec[5],rec[6],rec[7],rec[8],rec[9],rec[10]\n");
+        source
+            .replace("local offset=p[57]*256", "local offset=p[57]*256;local state=bit32.band(p[59],65535)")
+            .replace("return r[3],", "return bit32.bxor(r[3],p[60]),")
+            .replace("return r[2],r[3],", "return r[2],bit32.bxor(r[3],p[60]),")
+            .replace("up,env,varargs,nvar) end", &format!("up,env,varargs,nvar,state) end\n   state=if alt~=4294967295 and nxt==alt then bit32.bxor(state,rec[{alt_delta}] or 0) else bit32.bxor(state,rec[{next_delta}] or 0)"))
+    }
+
+    // These reuse the cached fixture and inspect AST/layout data; no handlers are run.
+    fn partitioned_control_fixture(partitions: i64) -> String {
+        let params = "op,ef,A,B,C,RF,HF,AUX,nxt,alt,top,rec,regs,up,env,varargs,nvar";
+        let helper_params = "code,effect,a,b,c,rf,hf,aux,nextpc,alternate,height,record,registers,ups,environment,args,nargs";
+        let mut replacement = String::new();
+        for residue in 0..partitions {
+            let metadata = if residue == 0 {
+                "local child=p[47][rf];for i=0,child[48]-1 do end;"
+            } else {
+                ""
+            };
+            replacement.push_str(&format!(
+                "local function part{residue}({helper_params}) if code=={residue} then {metadata}height=height+{residue} elseif code=={} then height=height+{} else error('unknown partition opcode') end;return nextpc,height end\n",
+                residue + partitions, 100 + residue,
+            ));
+        }
+        let entries = (0..partitions)
+            .map(|i| format!("[{i}]=part{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let selector = if partitions == 3 {
+            "op%3"
+        } else {
+            "bit32.band(op,3)"
+        };
+        replacement.push_str(&format!(
+            "local slots={{{entries}}}\ncontrol=function({params}) local gate=slots[{selector}];if gate==nil then error('missing partition') end;return gate({params}) end"
+        ));
+        let original = format!(
+            "control=function({params})\n   local child=p[47][RF]\n   for i=0,child[48]-1 do end\n   if op==1 then return nxt,top end\n  end"
+        );
+        let source = fixture(27, 11, false);
+        assert_eq!(source.matches(&original).count(), 1);
+        source.replace(&original, &replacement)
+    }
+
+    fn partition_controller(root: &Value) -> Value {
+        fn member_metadata(node: &mut Value) {
+            match node {
+                Value::Object(fields) => {
+                    for child in fields.values_mut() {
+                        member_metadata(child);
+                    }
+                    if fields.get("type").and_then(Value::as_str) == Some("AstExprIndexName")
+                        && fields.get("op").and_then(Value::as_str) == Some(".")
+                    {
+                        // Primitive alias normalization rebuilds dot members without parser decorations.
+                        fields.remove("op");
+                        fields.remove("indexLocation");
+                    }
+                }
+                Value::Array(items) => items.iter_mut().for_each(member_metadata),
+                _ => {}
+            }
+        }
+        let mut controller = walk(root)
+            .into_iter()
+            .find_map(|(n, _)| {
+                (ty(n) == "AstExprFunction"
+                    && array(&n["args"]).len() == 17
+                    && first(&n["args"])["name"] == "op")
+                    .then(|| n.clone())
+            })
+            .unwrap();
+        member_metadata(&mut controller);
+        controller
+    }
+
+    #[test]
+    fn partitioned_control_modulo_three_exposes_metadata_and_keeps_unknown_paths() {
+        for partitions in [3, 4] {
+            for guard in ["gate==nil", "nil==gate"] {
+                let source = partitioned_control_fixture(partitions).replace("gate==nil", guard);
+                let parsed = astutil::parse_ast(source.as_bytes()).unwrap();
+                let original = partition_controller(&parsed);
+                let normalized = super::super::normalize::cached(&parsed);
+                let ctrl = partition_controller(&normalized);
+                let chain =
+                    super::super::handler_chain(&body(&ctrl)[0], first(&ctrl["args"])).unwrap();
+                let expected = if partitions == 3 {
+                    vec![0, 1, 2, 3, 4, 5]
+                } else {
+                    vec![0, 1, 2, 3, 4, 5, 6, 7]
+                };
+                assert_eq!(
+                    chain
+                        .iter()
+                        .map(|p| p[0].as_i64().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                let increments = if partitions == 3 {
+                    vec![0, 1, 2, 100, 101, 102]
+                } else {
+                    vec![0, 1, 2, 3, 100, 101, 102, 103]
+                };
+                for (pair, increment) in chain.iter().zip(increments) {
+                    let returned = array(&pair[1]["body"]).last().unwrap();
+                    assert_eq!(ty(returned), "AstStatReturn");
+                    assert_eq!(array(&returned["list"]).len(), 2);
+                    for (value, parameter) in array(&returned["list"]).iter().zip([8, 10]) {
+                        assert_eq!(
+                            loc_of(value).map(lkey),
+                            Some(lkey(nth(&ctrl["args"], parameter)))
+                        );
+                    }
+                    let effect = walk(&pair[1])
+                        .into_iter()
+                        .find_map(|(n, _)| {
+                            (ty(n) == "AstStatAssign"
+                                && loc_of(first(&n["vars"])).map(lkey)
+                                    == Some(lkey(nth(&ctrl["args"], 10))))
+                            .then_some(n)
+                        })
+                        .unwrap();
+                    let sum = unparen(first(&effect["values"]));
+                    assert_eq!(sum["op"], "Add");
+                    assert_eq!(
+                        loc_of(&sum["left"]).map(lkey),
+                        Some(lkey(nth(&ctrl["args"], 10)))
+                    );
+                    assert_eq!(const_num(&sum["right"]), Some(f64::from(increment)));
+                }
+                let mut tail = &body(&ctrl)[0];
+                while ty(tail) == "AstStatIf" {
+                    tail = &tail["elsebody"];
+                }
+                assert_eq!(
+                    tail, &original["body"],
+                    "unknown opcodes must keep the fetch, guard and call"
+                );
+                let layout = super::super::analyze(source.as_bytes()).unwrap();
+                assert_eq!(layout["numeric_fields"]["children"], 47);
+                assert_eq!(layout["numeric_fields"]["num_upvalues"], 48);
+            }
+        }
+    }
+
+    #[test]
+    fn partitioned_control_peels_nested_boolean_dispatch_conditions() {
+        let source = partitioned_control_fixture(4)
+            .replace("if code==0 then", "if not not(not(code~=0)) then");
+        let parsed = astutil::parse_ast(source.as_bytes()).unwrap();
+        let normalized = super::super::normalize::cached(&parsed);
+        let ctrl = partition_controller(&normalized);
+        let chain = super::super::handler_chain(&body(&ctrl)[0], first(&ctrl["args"])).unwrap();
+        assert_eq!(
+            chain
+                .iter()
+                .map(|p| p[0].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+    }
+
+    #[test]
+    fn partitioned_control_rejects_selectors_keys_and_noninteger_opcodes() {
+        let source = partitioned_control_fixture(3);
+        let changes = [
+            ("slots[op%3]", "slots[op%4]"),
+            ("slots[op%3]", "slots[op%0]"),
+            ("slots[op%3]", "slots[op%3.5]"),
+            ("slots[op%3]", "slots[3%op]"),
+            ("slots[op%3]", "slots[op%RF]"),
+            ("slots[op%3]", "slots[other.band(op,3)]"),
+            ("slots[op%3]", "slots[bit32.band(op,3,audit())]"),
+            ("[2]=part2", "[1]=part2"),
+            ("[2]=part2", "[3]=part2"),
+            (",[2]=part2", ""),
+            ("[2]=part2", "[2]=part2,extra=audit()"),
+            ("[2]=part2", "[2]=nil"),
+            ("code==0 then", "code==-3 then"),
+            ("code==0 then", "code==0.5 then"),
+            ("code==3 then", "code==4294967298 then"),
+            ("code==3 then", "code==4 then"),
+        ];
+        for (from, to) in changes {
+            let changed = source.replace(from, to);
+            assert_ne!(changed, source, "{from}");
+            let parsed = astutil::parse_ast(changed.as_bytes()).unwrap();
+            let normalized = super::super::normalize::cached(&parsed);
+            assert_eq!(
+                partition_controller(&normalized),
+                partition_controller(&parsed),
+                "{from} -> {to}"
+            );
+        }
+    }
+
+    #[test]
+    fn partitioned_control_keeps_single_result_forwarding_unsupported() {
+        let call = "gate(op,ef,A,B,C,RF,HF,AUX,nxt,alt,top,rec,regs,up,env,varargs,nvar)";
+        for partitions in [3, 4] {
+            let source = partitioned_control_fixture(partitions)
+                .replace(&format!("return {call}"), &format!("return ({call})"));
+            let parsed = astutil::parse_ast(source.as_bytes()).unwrap();
+            assert_eq!(
+                partition_controller(&parsed)["body"]["body"][2]["list"][0]["type"],
+                "AstExprGroup"
+            );
+            let normalized = super::super::normalize::cached(&parsed);
+            let ctrl = partition_controller(&normalized);
+            assert_eq!(
+                body(&ctrl).len(),
+                3,
+                "single-result wrapper must not expand into multiple returns"
+            );
+            let returned = &body(&ctrl)[2]["list"][0];
+            assert_eq!(ty(returned), "AstExprGroup");
+            assert_eq!(ty(unparen(returned)), "AstExprCall");
+        }
+    }
+
+    #[test]
+    fn partitioned_control_keeps_method_selectors_unsupported() {
+        let source = partitioned_control_fixture(4).replace("bit32.band(op,3)", "bit32:band(op,3)");
+        let parsed = astutil::parse_ast(source.as_bytes()).unwrap();
+        let original = partition_controller(&parsed);
+        assert_eq!(body(&original)[0]["values"][0]["index"]["self"], true);
+        let normalized = super::super::normalize::cached(&parsed);
+        let ctrl = partition_controller(&normalized);
+        assert_eq!(
+            body(&ctrl).len(),
+            3,
+            "method lookup must retain the original wrapper"
+        );
+        assert_eq!(body(&ctrl)[0]["values"][0]["index"]["self"], true);
+        assert_eq!(ty(&body(&ctrl)[2]), "AstStatReturn");
+    }
+
+    #[test]
+    fn partitioned_control_keeps_effects_mutations_and_bad_forwarding_unsupported() {
+        let source = partitioned_control_fixture(3);
+        let changes = [
+            (
+                "if gate==nil then error('missing partition') end",
+                "audit()",
+            ),
+            (
+                "if gate==nil then error('missing partition') end",
+                "if gate==nil then error('missing partition') else audit() end",
+            ),
+            ("local gate=slots[op%3]", "local gate=slots[op%3],audit()"),
+            ("return gate(op,ef,A", "return gate(ef,op,A"),
+            (
+                "control=function(op,ef",
+                "local escape=slots;control=function(op,ef",
+            ),
+            (
+                "control=function(op,ef",
+                "slots[0]=part1;control=function(op,ef",
+            ),
+            (
+                "control=function(op,ef",
+                "part0=part1;control=function(op,ef",
+            ),
+        ];
+        for partitions in [3, 4] {
+            let source = partitioned_control_fixture(partitions);
+            for (from, to) in changes {
+                let from = if partitions == 4 {
+                    from.replace("op%3", "bit32.band(op,3)")
+                } else {
+                    from.into()
+                };
+                let to = if partitions == 4 {
+                    to.replace("op%3", "bit32.band(op,3)")
+                } else {
+                    to.into()
+                };
+                let changed = source.replace(&from, &to);
+                assert_ne!(changed, source);
+                let parsed = astutil::parse_ast(changed.as_bytes()).unwrap();
+                let normalized = super::super::normalize::cached(&parsed);
+                assert_eq!(
+                    partition_controller(&normalized),
+                    partition_controller(&parsed),
+                    "{from} -> {to}"
+                );
+            }
+        }
+        for changed in [
+            source.replacen("if code==0 then", "audit();if code==0 then", 1),
+            source.replacen("environment,args,nargs)", "environment,args)", 1),
+            source.replacen("environment,args,nargs)", "environment,args,nargs,...)", 1),
+            source.replace("control=function(op,ef,A,B,C,RF,HF,AUX,nxt,alt,top,rec,regs,up,env,varargs,nvar)", "control=function(op,ef,A,B,C,RF,HF,AUX,nxt,alt,top,rec,regs,up,env,varargs,nvar,...)"),
+        ] {
+            assert_ne!(changed, source);
+            let parsed = astutil::parse_ast(changed.as_bytes()).unwrap();
+            let normalized = super::super::normalize::cached(&parsed);
+            assert_eq!(partition_controller(&normalized), partition_controller(&parsed));
+        }
+    }
+
+    #[test]
+    fn cached_record_frame_accepts_an_unused_counted_dispatch_index() {
+        for (upper, header) in [
+            (7, "for tick=1,7 do"),
+            (2147483647i64, "for tick=1,2147483647,1 do"),
+            (7, "for rec=1,7 do"),
+        ] {
+            let source = fixture(27, 11, false).replace("while true do", header);
+            let layout = super::super::analyze(source.as_bytes()).unwrap();
+            assert_eq!(layout["cached_frame"], true);
+            assert_eq!(layout["loop"]["type"], "AstStatFor");
+            assert_eq!(layout["loop"]["to"]["value"], upper);
+            assert_eq!(layout["sem_index"], 27);
+            roles(&layout);
+        }
+    }
+
+    #[test]
+    fn counted_dispatch_retains_counter_and_record_shape_boundaries() {
+        let source = fixture(27, 11, false).replace("while true do", "for tick=1,7 do");
+        for changed in [
+            source.replace("local used=false", "local used=tick"),
+            source.replace("for tick=1,7 do", "for tick=1,7,2 do"),
+            source.replace(
+                "local op,ef,A,B,C,RF,HF,AUX,nxt,alt",
+                "local op,ef,A,B,C,RF,HF,AUX,nxt",
+            ),
+        ] {
+            let root = astutil::parse_ast(changed.as_bytes()).unwrap();
+            assert!(super::find(&root).is_none());
+        }
+    }
+
+    // Parser/layout data only: invert the existing fixture's six dispatch guards.
+    fn semantic_use_negated_fixture(semantic: i64, base: i64, reorder: bool) -> String {
+        let source = fixture(semantic, base, reorder);
+        let start = source.find("    if statement~=nil then ").unwrap();
+        let last = "elseif retcall~=nil then return retcall(rec,regs,fused,top,clr) end";
+        let end = start + source[start..].find(last).unwrap() + last.len();
+        let pattern = format!(
+            "for i=1,#pattern do local part=rec[{}+i];local A,B,C,RF,HF,AUX=fused(part);local op=bit32.bxor(string.byte(pattern,i),xor);simple(op,A,B,C,RF,HF,AUX,regs,kget,env,up,imp) end;used=true",
+            base - 1,
+        );
+        let mut dispatch = String::new();
+        for (local, action) in [
+            ("retcall", "return retcall(rec,regs,fused,top,clr)"),
+            (
+                "edgecall",
+                "nxt,top=edgecall(rec,regs,kget,imp,env,up,fused,nxt,alt,top);used=true",
+            ),
+            (
+                "envcall",
+                "top=envcall(rec,regs,kget,imp,env,up,fused,top);used=true",
+            ),
+            ("topcall", "top=topcall(rec,regs,kget,fused,top);used=true"),
+            ("pattern", pattern.as_str()),
+            (
+                "statement",
+                "statement(rec,regs,kget,imp,env,up,fused);used=true",
+            ),
+        ] {
+            dispatch = format!("if not ({local}) then {dispatch} else {action} end");
+        }
+        let mut changed = source;
+        changed.replace_range(start..end, &dispatch);
+        changed
+    }
+
+    #[test]
+    fn semantic_use_negated_guards_select_all_six_present_value_branches() {
+        for (semantic, base, reorder) in [(27, 11, false), (63, 35, true)] {
+            let source = semantic_use_negated_fixture(semantic, base, reorder);
+            let layout = super::super::analyze(source.as_bytes()).unwrap();
+            assert_eq!(layout["sem_index"], semantic);
+            assert_eq!(layout["part_base"], base);
+            roles(&layout);
+            for role in ["D1V", "D2V", "D3V", "D4V", "D5V"] {
+                let branch = &layout["branches"][role];
+                let calls = walk(branch)
+                    .into_iter()
+                    .filter(|(node, _)| {
+                        ty(node) == "AstExprCall"
+                            && loc_of(&node["func"]).map(lkey)
+                                == Some(lkey(&layout["role_local"][role]))
+                    })
+                    .count();
+                assert_eq!(calls, 1, "{role}");
+            }
+            assert_eq!(
+                layout["call_roles"]["D5"],
+                json!(["REC", "REGS", "KGET", "IMP", "ENV", "UP", "FUSED"])
+            );
+            assert_eq!(ty(first(&layout["branches"]["PAT"]["body"])), "AstStatFor");
+        }
+    }
+
+    #[test]
+    fn semantic_use_negated_guards_keep_multiple_and_unmatched_uses_unsupported() {
+        let source = semantic_use_negated_fixture(27, 11, false);
+        let action = "statement(rec,regs,kget,imp,env,up,fused);used=true";
+        let arm = format!("else {action} end");
+        assert_eq!(source.matches(&arm).count(), 1);
+        for changed in [
+            source.replace(&arm, &format!("else {action};{action} end")),
+            source.replace(
+                &arm,
+                &format!("else if statement then {action} end;used=true end"),
+            ),
+            source.replace("if not (statement) then", "if not (unrelated) then"),
+            fixture(27, 11, false).replace("if statement~=nil then", "if not statement then"),
+        ] {
+            assert_ne!(changed, source);
+            let error = super::super::analyze(changed.as_bytes()).unwrap_err();
+            assert_eq!(error.code, "unsupported");
+            assert_eq!(
+                error.message,
+                "record dispatch: semantic table use is ambiguous"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_use_negated_guards_keep_record_reader_argument_checks() {
+        let source = semantic_use_negated_fixture(27, 11, false);
+        let changed = source.replace(
+            "else statement(rec,regs,kget,imp,env,up,fused)",
+            "else statement(rec,regs,kget,imp,env,up)",
+        );
+        assert_ne!(changed, source);
+        let error = super::super::analyze(changed.as_bytes()).unwrap_err();
+        assert_eq!(error.code, "unsupported");
+        assert_eq!(
+            error.message,
+            "record dispatch: dedicated call lacks record/reader roles"
+        );
+    }
+
+    #[test]
+    fn cached_record_layout_legacy_roles() {
+        let layout = super::super::analyze(fixture(27, 11, false).as_bytes()).unwrap();
+        assert_eq!(layout["sem_index"], 27);
+        roles(&layout);
+    }
+
+    #[test]
+    fn cached_record_layout_derives_semantic_slot() {
+        let layout = super::super::analyze(fixture(63, 11, false).as_bytes()).unwrap();
+        assert_eq!(layout["sem_index"], 63);
+        roles(&layout);
+    }
+
+    #[test]
+    fn cached_record_layout_derives_part_base() {
+        let layout = super::super::analyze(fixture(27, 35, false).as_bytes()).unwrap();
+        assert_eq!(layout["part_base"], 35);
+        roles(&layout);
+    }
+
+    #[test]
+    fn cached_record_layout_uses_call_results_not_table_order() {
+        let layout = super::super::analyze(fixture(27, 11, true).as_bytes()).unwrap();
+        roles(&layout);
+    }
+
+    #[test]
+    fn cached_record_layout_rejects_conflicting_evidence() {
+        for (before, after) in [
+            ("if rec[11]~=nil", "if rec[12]~=nil"),
+            ("rec[10+i]", "rec[10+i*2]"),
+            ("top=envcall(", "nxt=envcall("),
+            (
+                "local retcall=returns[sem]",
+                "local retcall=returns[sem];local extra=edges[sem]",
+            ),
+        ] {
+            let source = fixture(27, 11, false);
+            let changed = source.replace(before, after);
+            assert_ne!(changed, source);
+            assert!(
+                super::super::analyze(changed.as_bytes()).is_err(),
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_record_layout_rejects_semantic_part_overlap() {
+        assert!(super::super::analyze(fixture(11, 11, false).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn cached_record_layout_derives_state_deltas() {
+        for (next_delta, alt_delta) in [(28, 29), (74, 83), (83, 74)] {
+            let layout =
+                super::super::analyze(stateful_fixture(next_delta, alt_delta).as_bytes()).unwrap();
+            assert_eq!(layout["stateful_records"], true);
+            assert_eq!(layout["numeric_fields"]["next_state_delta"], next_delta);
+            assert_eq!(layout["numeric_fields"]["alt_state_delta"], alt_delta);
+        }
+    }
+
+    #[test]
+    fn cached_record_layout_rejects_ambiguous_state_deltas() {
+        for source in [
+            stateful_fixture(74, 74),
+            stateful_fixture(10, 83),
+            stateful_fixture(74, 83).replace("nxt==alt", "pc==alt"),
+            stateful_fixture(74, 83).replace(
+                "state=if alt~=4294967295 and nxt==alt then bit32.bxor(state,rec[83] or 0) else bit32.bxor(state,rec[74] or 0)",
+                "state=1+(if alt~=4294967295 and nxt==alt then bit32.bxor(state,rec[83] or 0) else bit32.bxor(state,rec[74] or 0))",
+            ),
+            stateful_fixture(74, 83).replace(
+                "state=if alt~=",
+                "state=if alt~=4294967295 and nxt==alt then bit32.bxor(state,rec[84] or 0) else bit32.bxor(state,rec[75] or 0);state=if alt~=",
+            ),
+        ] {
+            assert_eq!(super::super::analyze(source.as_bytes()).unwrap_err().code, "unsupported");
+        }
+    }
+
+    #[test]
+    fn named_record_layout_derives_part_base() {
+        let source = r#"
+local regs,kget,fused,top,env,imp,up,pc,reader
+local returns,envtops,tops,edges,statements,scopedstatements,patterns,scopedpatterns={},{},{},{},{},{},{},{}
+local simple,mix,control,simpleset
+while true do
+ local rec,clr=reader(pc)
+ local op,ef,A,B,C,RF,HF,AUX,nxt,alt
+ op,ef,A,B,C,RF,HF,AUX,nxt,alt=rec[1],rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9],rec[10]
+ local sem=rec[37]
+ local retcall=returns[sem]
+ local envcall=envtops[sem]
+ local topcall=tops[sem]
+ local edgecall=edges[sem]
+ local statement=statements[sem]
+ if statement==nil then statement=scopedstatements[sem+256] end
+ local pattern=patterns[sem]
+ if pattern==nil then pattern=scopedpatterns[sem+256] end
+ if retcall~=nil then return retcall(rec,regs,fused,top,clr)
+ elseif envcall~=nil then top=envcall(rec,regs,kget,imp,env,up,fused,top)
+ elseif topcall~=nil then top=topcall(rec,regs,kget,fused,top)
+ elseif edgecall~=nil then nxt,top=edgecall(rec,regs,kget,imp,env,up,fused,nxt,alt,top)
+ elseif statement~=nil then statement(rec,regs,kget,imp,env,up,fused)
+ elseif pattern~=nil then
+  for i=1,#pattern do local part=rec[i+40];local A,B,C,RF,HF,AUX=fused(part);simple(A,B,C,RF,HF,AUX) end
+ elseif op==90 then nxt=mix(A,B,C,RF,HF,AUX)
+ elseif op==80 or op==81 then if op==80 then regs[A]=B elseif op==81 then regs[A]=C end
+ elseif simpleset[op]~=nil then simple(op,A,B,C,RF,HF,AUX,regs,kget,env,up,imp)
+ else control(op,ef,A,B,C,RF,HF,AUX,nxt,alt,top,rec,regs,up,env) end
+end
+"#;
+        let root = astutil::parse_ast(source.as_bytes()).unwrap();
+        let mut analyzer = Analyzer::new(&root, source).unwrap();
+        for (name, role) in [("fused", "FUSED"), ("env", "ENV"), ("top", "TOP")] {
+            let local = array(&root["body"][0]["vars"])
+                .iter()
+                .find(|v| v["name"] == name)
+                .unwrap();
+            analyzer.set(local, role).unwrap();
+        }
+        analyzer.loop_node = walk(&root)
+            .into_iter()
+            .find(|(n, _)| ty(n) == "AstStatWhile")
+            .unwrap()
+            .0;
+        analyzer.analyze_loop().unwrap();
+        assert_eq!(analyzer.out["sem_index"], 37);
+        assert_eq!(analyzer.out["part_base"], 41);
+        roles(&analyzer.out);
+    }
 }

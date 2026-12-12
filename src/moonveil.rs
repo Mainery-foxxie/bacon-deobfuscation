@@ -808,7 +808,8 @@ impl Renderer {
             return "function() end --[[not run in the trace]]".into();
         };
         if self.active.contains(&fid) || self.active.len() > 12 {
-            return "function() end".into();
+            return "function() end --[[UNKNOWN: recursive callback or expansion depth limit]]"
+                .into();
         }
         let bodies: Vec<_> = indices
             .iter()
@@ -891,7 +892,7 @@ impl Renderer {
         if lines.is_empty() && !probes.is_empty() {
             let mut groups: Vec<(String, Vec<String>)> = vec![];
             for b in &probes {
-                let text = self.body_lines(b, false).join("\n");
+                let text = self.body_lines(b, true).join("\n");
                 if !text.trim().is_empty() {
                     if let Some((_, names)) = groups.iter_mut().find(|(t, _)| *t == text) {
                         names.push(b.probe.clone().unwrap());
@@ -1226,6 +1227,32 @@ mod tests {
         assert!(out.starts_with("local connection\nconnection = game:GetService(\"RunService\").Heartbeat:Connect(function(dt)"));
         assert!(out.contains("\tconnection:Disconnect()\nend)"));
     }
+    #[test]
+    fn chunk_b_omitted_callback_expansion_is_explicitly_unknown() {
+        let log = "B\tM\tkind=main\nC\t1\ttask.spawn\t@F1\nE\tM\tok\nB\tF1\tkind=spawn\nC\t2\ttask.spawn\t@F1\nE\tF1\tok";
+        let mut renderer = Renderer::new(parse(log));
+        assert!(renderer.render().contains("UNKNOWN"));
+        renderer.active = vec![99; 13];
+        assert!(renderer.fn_text(1).contains("UNKNOWN"));
+    }
+
+    #[test]
+    fn chunk_b_probe_reconstruction_retains_failed_or_cut_status() {
+        for status in ["err:synthetic stop", "cut"] {
+            let log = format!("B\tM\tkind=main\nC\t1\tworkspace.ChildAdded:Connect\t@F1\nE\tM\tok\nB\tF1\tkind=event;param=inst;dist=near\nE\tF1\tok\nB\tF1\tkind=event;param=inst;dist=near\t\"Door\"\nC\t2\tprint\t\"observed\"\nE\tF1\t{status}");
+            let out = render(&log);
+            assert!(out.contains("print(\"observed\")"));
+            assert!(
+                out.contains(if status == "cut" {
+                    "trace cut here"
+                } else {
+                    "STOPPED"
+                }),
+                "{out}"
+            );
+        }
+    }
+
     #[test]
     fn loops_and_unobserved_work_have_explicit_labels() {
         assert_eq!(render("B\\tM\\tkind=main\nC\\t1\\tworkspace:GetChildren\\t\nI\\t1\\t@R1\nX\\t1\nE\\tM\\tok"),"for _, child in ipairs(workspace:GetChildren()) do\n\t-- UNKNOWN: nothing observable was done with each item\nend");

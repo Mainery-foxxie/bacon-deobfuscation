@@ -218,7 +218,21 @@ pub fn flatten_dispatchers(source: &str, root: &Value) -> Result<(String, usize)
         }) {
             continue;
         }
-        let Some(selector) = local_key(&loop_["condition"]) else {
+        let condition = unparen(&loop_["condition"]);
+        // Proven integer-or-nil transitions make these literal nil guards equivalent to truthiness.
+        let selector = if kind(condition) == "AstExprBinary" && text(condition, "op") == "CompareNe"
+        {
+            if kind(unparen(&condition["right"])) == "AstExprConstantNil" {
+                local_key(&condition["left"])
+            } else if kind(unparen(&condition["left"])) == "AstExprConstantNil" {
+                local_key(&condition["right"])
+            } else {
+                None
+            }
+        } else {
+            local_key(condition)
+        };
+        let Some(selector) = selector else {
             continue;
         };
         let Some(block) = parent.filter(|p| kind(p) == "AstStatBlock") else {
@@ -459,4 +473,84 @@ pub fn flatten_dispatchers(source: &str, root: &Value) -> Result<(String, usize)
         kept.push(edit);
     }
     Ok((apply(source, kept)?, flattened))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::astutil::parse_ast;
+
+    #[test]
+    fn nil_guard_preserves_dispatch_order_and_arm_scopes() {
+        for guard in ["state", "state ~= nil", "nil ~= state", "(nil) ~= (state)"] {
+            let source = format!(
+                "local state = 0\nwhile {guard} do\n\tif state == 0 then\n\t\tlocal value = mark(\"first\")\n\t\temit(value)\n\t\tstate = 1\n\telseif state == 1 then\n\t\tlocal value = mark(\"second\")\n\t\temit(value)\n\t\tstate = nil\n\tend\nend\nemit(\"after\")\n"
+            );
+            let root = parse_ast(source.as_bytes()).unwrap();
+            let (out, count) = flatten_dispatchers(&source, &root).unwrap();
+            assert_eq!(count, 1, "{guard}");
+            assert_eq!(
+                out,
+                "\ndo\n\tlocal value = mark(\"first\")\n\temit(value)\nend\ndo\n\tlocal value = mark(\"second\")\n\temit(value)\nend\nemit(\"after\")\n",
+                "{guard}"
+            );
+            parse_ast(out.as_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn nil_guard_rejects_unproved_transitions_and_selector_reads() {
+        for guard in ["state ~= nil", "nil ~= state"] {
+            for body in [
+                "state = if flag then 1 else nil",
+                "if flag then state = 1 else state = nil end",
+                "if flag then state = 2 end\nstate = 1",
+                "state = next_state()",
+                "state = 0",
+                "state = 2",
+                "state = false",
+                "state += 1\nstate = 1",
+                "emit(state)\nstate = 1",
+                "local function observe() return state end\nstate = 1",
+                "if flag then break end\nstate = 1",
+                "if flag then continue end\nstate = 1",
+            ] {
+                let source = format!(
+                    "local state = 0\nwhile {guard} do\n\tif state == 0 then\n\t\t{body}\n\telseif state == 1 then\n\t\temit(\"second\")\n\t\tstate = nil\n\tend\nend\n"
+                );
+                let root = parse_ast(source.as_bytes()).unwrap();
+                let (out, count) = flatten_dispatchers(&source, &root).unwrap();
+                assert_eq!(count, 0, "{guard}: {body}");
+                assert_eq!(out, source, "{guard}: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn nil_guard_requires_literal_nil_and_private_local() {
+        for guard in [
+            "state == nil",
+            "nil == state",
+            "state ~= false",
+            "state ~= next_state()",
+            "next_state() ~= nil",
+            "state ~= nil and flag",
+        ] {
+            let source = format!(
+                "local state = 0\nwhile {guard} do\n\tif state == 0 then\n\t\temit(\"first\")\n\t\tstate = nil\n\tend\nend\n"
+            );
+            let root = parse_ast(source.as_bytes()).unwrap();
+            assert_eq!(
+                flatten_dispatchers(&source, &root).unwrap(),
+                (source.clone(), 0),
+                "{guard}"
+            );
+        }
+        let source = "local state = 0\nwhile state ~= nil do\n\tif state == 0 then\n\t\temit(\"first\")\n\t\tstate = nil\n\tend\nend\nemit(state)\n";
+        let root = parse_ast(source.as_bytes()).unwrap();
+        assert_eq!(
+            flatten_dispatchers(source, &root).unwrap(),
+            (source.to_owned(), 0)
+        );
+    }
 }

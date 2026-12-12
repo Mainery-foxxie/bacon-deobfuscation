@@ -187,9 +187,17 @@ fn dump_header(loader: &Value) -> Result<Vec<u8>> {
     let sem = loader["sem_index"]
         .as_i64()
         .ok_or_else(|| err("semantic index missing"))?;
+    let part_base = match loader.get("part_base") {
+        None => 11,
+        Some(value) => value
+            .as_i64()
+            .filter(|base| *base > 10)
+            .ok_or_else(|| err("invalid instruction-part base"))?,
+    };
     let mut head = TEMPLATE
         .replace("%PERM%", &perm)
-        .replace("%SEMIDX%", &sem.to_string());
+        .replace("%SEMIDX%", &sem.to_string())
+        .replace("%PARTBASE%", &part_base.to_string());
     head.push('\n');
     if loader["layout"] == "numeric" {
         let mut fields = vec![];
@@ -254,7 +262,25 @@ fn dump_header(loader: &Value) -> Result<Vec<u8>> {
             let junk = loader["junk_op"]
                 .as_i64()
                 .ok_or_else(|| err("stateful junk operation missing"))?;
-            fields.push(format!("entry_state={state},junk_op={junk}"));
+            let deltas = match (
+                loader["numeric_fields"].get("next_state_delta"),
+                loader["numeric_fields"].get("alt_state_delta"),
+            ) {
+                (None, None) => (28, 29),
+                (Some(next), Some(alt)) => {
+                    let index = |value: &Value| value.as_i64().filter(|index| *index > 10);
+                    let (next, alt) = index(next)
+                        .zip(index(alt))
+                        .filter(|(next, alt)| next != alt)
+                        .ok_or_else(|| err("invalid stateful edge delta fields"))?;
+                    (next, alt)
+                }
+                _ => return Err(err("incomplete stateful edge delta fields")),
+            };
+            fields.push(format!(
+                "entry_state={state},junk_op={junk},next_state_delta={},alt_state_delta={}",
+                deltas.0, deltas.1
+            ));
         }
         head.push_str(&format!("__RL.NUMERIC={{{}}}\n", fields.join(",")));
     }
@@ -409,4 +435,187 @@ fn cached_dump_script(loader: &Value) -> Result<Vec<u8>> {
     result.extend(b"\nlocal require=nil;local loadstring=nil;\n");
     result.extend(out);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dump_header_preserves_relocated_record_parts() {
+        let loader = json!({
+            "layout":"named", "sem_index":37, "part_base":41,
+            "perm":{"0":[1,2,3,4,5,6,7,8,9,10]}
+        });
+        let mut script = dump_header(&loader).unwrap();
+        script.extend_from_slice(
+            br#"
+local record = {25,0,0,0,0,0,0,0,4294967295,4294967295}
+record[37] = 17
+record[41] = {20,0,2,3,4,5,6,7,4294967295,4294967295}
+local proto = {
+    numParams=0, isVararg=false, numUpvalues=0, maxStack=8,
+    entry=0, dispatchFormat=0, vmFamily=0, instructionCount=1,
+    children={}, constantData={}, recordData={[0]=true},
+    instructionReader=function() return record end,
+}
+__RL.PROTOS={[0]=proto}
+__RL.MAINIDX=0
+__RL.MK=function() return function() end end
+__RL.XORKEY=0
+__RL.SIMPLESET={}
+__RL.P1={}
+__RL.P2={}
+for i=1,6 do __RL["D"..i]={} end
+__DUMPER()
+"#,
+        );
+        let output =
+            crate::sandbox::run_luau(&script, std::time::Duration::from_secs(5), 128, 1).unwrap();
+        let image = crate::dump::parse_dump(&crate::astutil::latin1(&output)).unwrap();
+        let record = &image["protos"]["0"]["recs"]["0"];
+        assert_eq!(record["sem"], 17);
+        assert_eq!(
+            record["parts"],
+            json!([[20, 0, 2, 3, 4, 5, 6, 7, 4294967295u64, 4294967295u64]])
+        );
+        for base in [json!(0), json!(-1), json!(10), json!(11.5), Value::Null] {
+            let mut invalid = loader.clone();
+            invalid["part_base"] = base;
+            assert!(dump_header(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn dump_header_waits_for_reader_initialized_layout_and_masks() {
+        let loader = json!({
+            "layout":"numeric", "sem_index":2,
+            "perm":{"0":[1,2,3,4,5,6,7,8,9,10]},
+            "record_masks":{"0":{"1":19}},
+            "numeric_fields":{
+                "num_params":1,"is_vararg":2,"num_upvalues":3,"max_stack":4,
+                "entry":5,"dispatch_format":6,"vm_family":7,"reg_shift":8,
+                "record_data":9,"constant_data":10,"children":11,
+                "aot_handler":12,"record_reader":13,"constant_reader":14
+            }
+        });
+        let mut script = dump_header(&loader).unwrap();
+        script.extend_from_slice(
+            br#"
+local record={bit32.bxor(25,173),0,0,0,0,0,0,0,4294967295,4294967295}
+local proto={[1]=0,[2]=false,[3]=0,[4]=1,[5]=0,[7]=0,[8]=0,
+    [9]={[0]=true},[10]={},[11]={}}
+__RL.PROTOS={[0]=proto}
+__RL.MAINIDX=0
+__RL.MK=function(p)
+    return function()
+        p[6]=0
+        p[19]=173
+        return function() return record end,function() end
+    end
+end
+__RL.XORKEY=0
+__RL.SIMPLESET={}
+__RL.P1={}
+__RL.P2={}
+for i=1,6 do __RL["D"..i]={} end
+__DUMPER()
+"#,
+        );
+        let output =
+            crate::sandbox::run_luau(&script, std::time::Duration::from_secs(5), 128, 1).unwrap();
+        let image = crate::dump::parse_dump(&crate::astutil::latin1(&output)).unwrap();
+        assert_eq!(image["protos"]["0"]["df"], 0);
+        assert_eq!(image["protos"]["0"]["recs"]["0"]["T"][0], 25);
+    }
+
+    #[test]
+    fn dump_header_uses_derived_state_delta_fields() {
+        let loader = json!({
+            "layout":"numeric", "cached_frame":true, "stateful_records":true,
+            "sem_index":2,"junk_op":255,
+            "perm":{"0":[1,2,3,4,5,6,7,8,9,10]},
+            "numeric_fields":{
+                "num_params":1,"is_vararg":2,"num_upvalues":3,"max_stack":4,
+                "entry":5,"vm_family":7,"reg_shift":8,
+                "record_data":9,"constant_data":10,"children":11,
+                "constant_reader":14,"entry_state":15,
+                "next_state_delta":43,"alt_state_delta":44
+            }
+        });
+        let mut script = dump_header(&loader).unwrap();
+        script.extend_from_slice(
+            br#"
+local proto={[1]=0,[2]=false,[3]=0,[4]=4,[5]=0,[7]=0,[8]=0,
+    [9]={[0]=true,[1]=true,[2]=true},[10]={},[11]={},[14]=function() end,[15]=5}
+__RL.PROTOS={[0]=proto}
+__RL.MAINIDX=0
+__RL.READER_CACHE={}
+__RL.READER_INIT=function(p)
+    __RL.READER_CACHE[p]=function(id,state)
+        assert(state==(if id==0 then 5 elseif id==1 then 12 else 6), "state delta not followed")
+        local record={25,0,bit32.bxor(1,state),state,state,0,0,0,
+            if id==0 then 1 else 4294967295,if id==0 then 2 else 4294967295}
+        record[43]=if id==0 then 9 else 0
+        record[44]=if id==0 then 3 else 0
+        return record
+    end
+end
+__RL.XORKEY=0
+__RL.SIMPLESET={}
+__RL.P1={}
+__RL.P2={}
+for i=1,6 do __RL["D"..i]={} end
+__DUMPER()
+"#,
+        );
+        let output =
+            crate::sandbox::run_luau(&script, std::time::Duration::from_secs(5), 128, 1).unwrap();
+        let image = crate::dump::parse_dump(&crate::astutil::latin1(&output)).unwrap();
+        assert_eq!(image["protos"]["0"]["recs"].as_object().unwrap().len(), 3);
+        assert_eq!(image["protos"]["0"]["recs"]["1"]["T"][2], 1);
+        assert_eq!(image["protos"]["0"]["recs"]["2"]["T"][2], 1);
+        let mut legacy = loader.clone();
+        for key in ["next_state_delta", "alt_state_delta"] {
+            legacy["numeric_fields"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+        }
+        let mut legacy_script = dump_header(&legacy).unwrap();
+        let synthetic = std::str::from_utf8(&script).unwrap();
+        let body = synthetic.split("local proto=").nth(1).unwrap();
+        legacy_script.extend_from_slice(
+            format!(
+                "local proto={}",
+                body.replace("record[43]", "record[28]")
+                    .replace("record[44]", "record[29]")
+            )
+            .as_bytes(),
+        );
+        let output =
+            crate::sandbox::run_luau(&legacy_script, std::time::Duration::from_secs(5), 128, 1)
+                .unwrap();
+        assert_eq!(
+            crate::dump::parse_dump(&crate::astutil::latin1(&output)).unwrap(),
+            image
+        );
+        for (next, alt) in [
+            (json!(43), json!(43)),
+            (json!(43.5), json!(44)),
+            (Value::Null, json!(44)),
+        ] {
+            let mut invalid = loader.clone();
+            invalid["numeric_fields"]["next_state_delta"] = next;
+            invalid["numeric_fields"]["alt_state_delta"] = alt;
+            assert!(dump_header(&invalid).is_err());
+        }
+        let mut incomplete = loader.clone();
+        incomplete["numeric_fields"]
+            .as_object_mut()
+            .unwrap()
+            .remove("alt_state_delta");
+        assert!(dump_header(&incomplete).is_err());
+    }
 }

@@ -12,6 +12,7 @@ local __fld = function(v)
 end
 local __PERM = %PERM%
 local __SEMIDX = %SEMIDX%
+local __PARTBASE = %PARTBASE%
 function __DUMPER()
   local RL = __RL
   local out = {}
@@ -51,6 +52,24 @@ function __DUMPER()
     if P == nil then error("prototype mapping missing", 0) end
     if RL.PROTO_INIT ~= nil then RL.PROTO_INIT(P) end
     local stateful = numeric and numeric.entry_state ~= nil
+    -- Set aside the native handler while creating data readers, then restore it.
+    local aot, instructionReader, constantReader
+    if RL.READER_INIT then
+      RL.READER_INIT(P)
+      instructionReader = RL.READER_CACHE[P]
+      constantReader = P[numeric.constant_reader]
+    elseif numeric ~= nil then
+      aot = P[numeric.aot_handler]
+      P[numeric.aot_handler] = nil
+    else
+      aot = P.aotHandler
+      P.aotHandler = nil
+    end
+    if not RL.READER_INIT then
+      local f = mk(P, {})
+      instructionReader, constantReader = f(__DUMP)
+    end
+    -- Reader setup may initialize the layout and its masks lazily.
     local entryState = stateful and P[numeric.entry_state] or nil
     local format = numeric and (stateful and 0 or P[numeric.dispatch_format]) or P.dispatchFormat
     local pm = __PERM[format]
@@ -70,25 +89,6 @@ function __DUMPER()
       end
       if mask ~= nil then return bit32.bxor(value, mask) end
       return value
-    end
-    -- newer builds compile some protos to a native Lua function (aotHandler) that the frame runs before the point
-    -- where the dump returns; on its own it would index upvalues that do not exist.  The records are all we want, so
-    -- the handler is set aside while the frame is made and put back afterwards.
-    local aot, instructionReader, constantReader
-    if RL.READER_INIT then
-      RL.READER_INIT(P)
-      instructionReader = RL.READER_CACHE[P]
-      constantReader = P[numeric.constant_reader]
-    elseif numeric ~= nil then
-      aot = P[numeric.aot_handler]
-      P[numeric.aot_handler] = nil
-    else
-      aot = P.aotHandler
-      P.aotHandler = nil
-    end
-    if not RL.READER_INIT then
-      local f = mk(P, {})
-      instructionReader, constantReader = f(__DUMP)
     end
     if numeric ~= nil then
       if not RL.READER_INIT then P[numeric.aot_handler] = aot end
@@ -154,7 +154,7 @@ function __DUMPER()
         if field(record, pm[1], state) == numeric.junk_op then
           nxt = bit32.bxor(nxt, RL.MIX(field(record, pm[3], state), field(record, pm[4], state), field(record, pm[5], state), field(record, pm[6], state), field(record, pm[7], state), field(record, pm[8], state)))
         end
-        for _, edge in {{nxt, record[28]}, {alt, record[29]}} do
+        for _, edge in {{nxt, record[numeric.next_state_delta]}, {alt, record[numeric.alt_state_delta]}} do
           if edge[1] ~= 4294967295 then
             assert(type(edge[2]) == "number", "stateful edge has no decoding delta")
             pending[#pending + 1] = {edge[1], bit32.bxor(state, edge[2])}
@@ -179,7 +179,7 @@ function __DUMPER()
       for i = 1, 10 do raw[i] = __fld(field(T, i, state)) end
       local sem = T[__SEMIDX]
       local parts = {}
-      local pi = 11
+      local pi = __PARTBASE
       while T[pi] ~= nil do
         local pr = {}
         for i = 1, 10 do pr[i] = __fld(field(T[pi], i)) end

@@ -857,7 +857,9 @@ impl Classifier {
     pub fn structural(&self, body: &Value) -> Option<String> {
         let has_role = |node: &Value, role: &str| {
             loc(node).is_some_and(|key| {
-                self.loc.get(role) == Some(&key) || self.loader["role_aliases"][&key] == role
+                self.loc.get(role) == Some(&key)
+                    || self.loader["roles"][&key] == role
+                    || self.loader["role_aliases"][&key] == role
             })
         };
         let stmts = array(&body["body"]);
@@ -875,32 +877,112 @@ impl Classifier {
                 return Some("CAPTURE".into());
             }
         }
-        let (mut nup, mut children, mut kget, mut forin) = (false, false, false, false);
-        let mut nodes = vec![];
-        walk(body, &mut nodes);
-        for node in nodes {
-            if ty(node) == "AstExprIndexName" {
-                nup |= node["index"] == "numUpvalues";
-                children |= node["index"] == "children";
-            }
-            if self.loader["layout"] == "numeric" && ty(node) == "AstExprIndexExpr" {
-                nup |= cn(&node["index"]) == self.loader["numeric_fields"]["num_upvalues"].as_f64();
-                let base = unparen(&node["expr"]);
-                if ty(base) == "AstExprIndexExpr" && has_role(&base["expr"], "PROTO") {
-                    children |=
-                        cn(&base["index"]) == self.loader["numeric_fields"]["children"].as_f64();
+        fn field<'a>(
+            node: &'a Value,
+            loader: &Value,
+            name: &str,
+            numeric: &str,
+        ) -> Option<&'a Value> {
+            let node = unparen(node);
+            ((ty(node) == "AstExprIndexName" && node["index"] == name)
+                || (loader["layout"] == "numeric"
+                    && ty(node) == "AstExprIndexExpr"
+                    && cn(&node["index"])
+                        .is_some_and(|n| Some(n) == loader["numeric_fields"][numeric].as_f64())))
+            .then(|| unparen(&node["expr"]))
+        }
+        // shortcut: follow unchanged local initializers only; use CFG provenance for reassigned children.
+        fn origin<'a>(
+            mut node: &'a Value,
+            bindings: &BTreeMap<String, &'a Value>,
+            changed: &BTreeSet<String>,
+        ) -> Option<&'a Value> {
+            let mut seen = BTreeSet::new();
+            loop {
+                node = unparen(node);
+                let Some(key) = loc(node) else {
+                    return Some(node);
+                };
+                if changed.contains(&key) || !seen.insert(key.clone()) {
+                    return None;
+                }
+                match bindings.get(&key) {
+                    Some(value) => node = value,
+                    None => return Some(node),
                 }
             }
-            if ty(node) == "AstExprCall" {
-                kget |= has_role(&node["func"], "KGET");
-            }
-            forin |= ty(node) == "AstStatForIn";
         }
-        if nup && children {
-            Some("NEWCLOSURE".into())
-        } else if nup && kget {
-            Some("DUPCLOSURE".into())
-        } else if forin && !nup {
+        let mut nodes = vec![];
+        walk(body, &mut nodes);
+        let (mut bindings, mut changed) = (BTreeMap::new(), BTreeSet::new());
+        for &node in &nodes {
+            if ty(node) == "AstStatLocal" {
+                let values = array(&node["values"]);
+                for (i, var) in array(&node["vars"]).iter().enumerate() {
+                    let key = location(var);
+                    if values.len() != array(&node["vars"]).len()
+                        || bindings.insert(key.clone(), &values[i]).is_some()
+                    {
+                        changed.insert(key);
+                    }
+                }
+            } else if ty(node) == "AstStatAssign" {
+                changed.extend(array(&node["vars"]).iter().filter_map(loc));
+            } else if ty(node) == "AstStatCompoundAssign" {
+                changed.extend(loc(&node["var"]));
+            }
+        }
+        let resolve = |node| origin(node, &bindings, &changed);
+        let mut closure = None;
+        for &node in &nodes {
+            if ty(node) != "AstExprCall" || node["self"] == true {
+                continue;
+            }
+            let Some(maker) = resolve(&node["func"]) else {
+                continue;
+            };
+            if !has_role(maker, "MK") && !has_role(maker, "MKFN") {
+                continue;
+            }
+            let Some(child) = array(&node["args"]).first().and_then(resolve) else {
+                continue;
+            };
+            // The upvalue count and the factory argument must come from the same child binding.
+            if !nodes.iter().any(|n| {
+                field(n, &self.loader, "numUpvalues", "num_upvalues")
+                    .and_then(resolve)
+                    .is_some_and(|base| std::ptr::eq(base, child))
+            }) {
+                continue;
+            }
+            let name = if ty(child) == "AstExprIndexExpr"
+                && resolve(&child["expr"])
+                    .and_then(|n| field(n, &self.loader, "children", "children"))
+                    .and_then(resolve)
+                    .is_some_and(|n| has_role(n, "PROTO"))
+            {
+                "NEWCLOSURE"
+            } else if ty(child) == "AstExprCall"
+                && child["self"] != true
+                && array(&child["args"]).len() == 1
+                && resolve(&child["func"]).is_some_and(|n| has_role(n, "KGET"))
+            {
+                "DUPCLOSURE"
+            } else {
+                continue;
+            };
+            if closure.is_some_and(|previous| previous != name) {
+                return None;
+            }
+            closure = Some(name);
+        }
+        if let Some(name) = closure {
+            Some(name.into())
+        } else if nodes.iter().any(|n| ty(n) == "AstStatForIn")
+            && !nodes
+                .iter()
+                .any(|n| field(n, &self.loader, "numUpvalues", "num_upvalues").is_some())
+        {
             Some("CLOSEUPVALS".into())
         } else {
             None
@@ -1030,6 +1112,17 @@ impl Classifier {
             }
         }
         fold_record_indexes(&mut f, &rec_loc, &scalars);
+        let part_base = match self.loader.get("part_base") {
+            None => 11,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0 && n <= u32::MAX - 7)
+                .ok_or_else(|| err("invalid dedicated record part_base"))?,
+        };
+        if part_base != 11 {
+            normalize_record_parts(&mut f, &rec_loc, part_base)?;
+        }
         let f = &f;
         let body = array(&f["body"]["body"]);
         if ti == 1 {
@@ -1337,6 +1430,49 @@ fn fold_record_indexes(node: &mut Value, rec_loc: &str, scalars: &Value) {
         _ => {}
     }
 }
+
+fn normalize_record_parts(node: &mut Value, rec_loc: &str, base: u32) -> Result<()> {
+    if ty(node) == "AstStatLocal"
+        && array(&node["vars"]).len() == 1
+        && array(&node["values"]).len() == 1
+    {
+        let mut value = &mut node["values"][0];
+        while ty(value) == "AstExprGroup" {
+            value = &mut value["expr"];
+        }
+        if ty(value) == "AstExprIndexExpr" && loc(&value["expr"]).as_deref() == Some(rec_loc) {
+            let index = cn(&value["index"])
+                .filter(|n| {
+                    n.is_finite()
+                        && n.fract() == 0.0
+                        && *n >= f64::from(base)
+                        && *n < f64::from(base) + 8.0
+                })
+                .ok_or_else(|| err("shifted dedicated record index is not a known part read"))?;
+            // Trial records use slots 11..18; only the record-part coordinates change.
+            value["index"] = json!({"type":"AstExprConstantNumber","value":index-f64::from(base)+11.0,"location":value["index"]["location"]});
+            return Ok(());
+        }
+    }
+    if loc(node).as_deref() == Some(rec_loc) {
+        return Err(err("shifted dedicated record escapes direct indexed reads"));
+    }
+    match node {
+        Value::Object(fields) => {
+            for child in fields.values_mut() {
+                normalize_record_parts(child, rec_loc, base)?;
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                normalize_record_parts(child, rec_loc, base)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn loc_of(v: &Value) -> Option<String> {
     loc(v)
 }
@@ -1365,4 +1501,172 @@ pub fn classify(loader: &Value, dump: &Value, timeout: Duration) -> Result<Value
     let mut loader = loader.clone();
     loader["scalar_bindings"] = dump["scalars"].clone();
     Classifier::new(&loader, domains, Some(deadline)).classify_all(&ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local(name: &str) -> Value {
+        json!({"type":"AstExprLocal","local":{"location":name}})
+    }
+
+    fn dedicated_move(index: Value) -> Value {
+        json!({"type":"AstExprFunction","args":[{"location":"rec"}],"body":{"type":"AstStatBlock","body":[{
+            "type":"AstStatBlock","body":[
+                {"type":"AstStatLocal","vars":[{"location":"part"}],"values":[{"type":"AstExprIndexExpr","expr":local("rec"),"index":index}]},
+                {"type":"AstStatLocal","vars":[{"location":"a"},{"location":"b"},{"location":"c"},{"location":"rf"},{"location":"hf"},{"location":"aux"}],"values":[{"type":"AstExprCall","func":local("fused"),"args":[local("part")],"self":false}]},
+                {"type":"AstStatAssign","vars":[{"type":"AstExprIndexExpr","expr":local("regs"),"index":local("a")}],"values":[{"type":"AstExprIndexExpr","expr":local("regs"),"index":local("b")}]}
+            ]
+        }]}})
+    }
+
+    fn classifier(base: Option<u64>) -> Classifier {
+        let mut loader = json!({"role_local":{"REGS":{"location":"regs"},"FUSED":{"location":"fused"}},"call_roles":{"D2":["REC"]}});
+        if let Some(base) = base {
+            loader["part_base"] = json!(base);
+        }
+        Classifier::new(&loader, BTreeMap::new(), None)
+    }
+
+    fn closure_handler(numeric: bool, duplicate: bool) -> (Classifier, Value) {
+        let index = |expr: Value, field: &str, slot: u64| {
+            if numeric {
+                json!({"type":"AstExprIndexExpr","expr":expr,"index":{"type":"AstExprConstantNumber","value":slot}})
+            } else {
+                json!({"type":"AstExprIndexName","expr":expr,"index":field})
+            }
+        };
+        let child = if duplicate {
+            json!({"type":"AstExprCall","func":local("kget"),"args":[local("rf")],"self":false})
+        } else {
+            json!({"type":"AstExprIndexExpr","expr":index(local("proto"),"children",26),"index":local("rf")})
+        };
+        let body = json!({"type":"AstStatBlock","body":[
+            {"type":"AstStatLocal","vars":[{"location":"child"}],"values":[child]},
+            {"type":"AstStatLocal","vars":[{"location":"nup"}],"values":[index(local("child"),"numUpvalues",3)]},
+            {"type":"AstStatExpr","expr":{"type":"AstExprCall","func":local("make"),"args":[local("child"),local("up")],"self":false}}
+        ]});
+        let loader = json!({"layout":if numeric {"numeric"} else {"named"},"numeric_fields":{"num_upvalues":3,"children":26},"role_local":{"PROTO":{"location":"proto"},"KGET":{"location":"kget"}},"roles":{"make":"MKFN"}});
+        (Classifier::new(&loader, BTreeMap::new(), None), body)
+    }
+
+    #[test]
+    fn classify_structural_closures_preserve_linked_child_sources() {
+        for numeric in [false, true] {
+            for (duplicate, expected) in [(false, "NEWCLOSURE"), (true, "DUPCLOSURE")] {
+                let (classifier, body) = closure_handler(numeric, duplicate);
+                assert_eq!(classifier.structural(&body).as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn classify_structural_closure_requires_linked_factory_and_upvalue_count() {
+        for duplicate in [false, true] {
+            let (classifier, body) = closure_handler(true, duplicate);
+            let mut missing = body.clone();
+            missing["body"].as_array_mut().unwrap().pop();
+            assert_eq!(classifier.structural(&missing), None);
+
+            let mut wrong_factory = body.clone();
+            wrong_factory["body"][2]["expr"]["func"] = local("unrecognized");
+            assert_eq!(classifier.structural(&wrong_factory), None);
+
+            let mut wrong_argument = body.clone();
+            wrong_argument["body"][2]["expr"]["args"][0] = local("unrelated");
+            assert_eq!(classifier.structural(&wrong_argument), None);
+
+            let mut unrelated_count = body.clone();
+            unrelated_count["body"][1]["values"][0]["expr"] = local("unrelated");
+            assert_eq!(classifier.structural(&unrelated_count), None);
+
+            let mut reassigned = body.clone();
+            reassigned["body"].as_array_mut().unwrap().insert(
+                2,
+                json!({
+                    "type":"AstStatAssign","vars":[local("child")],"values":[local("unrelated")]
+                }),
+            );
+            assert_eq!(classifier.structural(&reassigned), None);
+        }
+    }
+
+    #[test]
+    fn classify_part_base_preserves_legacy_and_shifted_moves() {
+        for (base, index) in [(None, 11), (Some(11), 11), (Some(41), 41), (Some(41), 42)] {
+            let f = dedicated_move(json!({"type":"AstExprConstantNumber","value":index}));
+            let original = f.clone();
+            let mut classifier = classifier(base);
+            classifier.classify_ded(2, 7, &f).unwrap();
+            let part = if index == 42 { 1 } else { 0 };
+            assert_eq!(
+                classifier.mapping["ded"]["2:7"],
+                json!([["MOVE", part, {}, false]])
+            );
+            assert_eq!(classifier.mapping["unknown"], json!([]));
+            assert_eq!(f, original);
+        }
+    }
+
+    #[test]
+    fn classify_part_base_folds_only_unchanged_scalar_indexes() {
+        let f = dedicated_move(local("encoded_index"));
+        let mut classifier = classifier(Some(41));
+        classifier.loader["scalar_bindings"] = json!({"encoded_index":41});
+        classifier.classify_ded(2, 7, &f).unwrap();
+        assert_eq!(
+            classifier.mapping["ded"]["2:7"],
+            json!([["MOVE", 0, {}, false]])
+        );
+
+        let mut changed = f.clone();
+        changed["body"]["body"].as_array_mut().unwrap().insert(0, json!({
+            "type":"AstStatAssign","vars":[local("encoded_index")],"values":[{"type":"AstExprConstantNumber","value":42}]
+        }));
+        assert!(classifier.classify_ded(2, 8, &changed).is_err());
+    }
+
+    #[test]
+    fn classify_part_base_rejects_ambiguous_record_access() {
+        for index in [
+            local("dynamic_index"),
+            json!({"type":"AstExprConstantNumber","value":37}),
+            json!({"type":"AstExprConstantNumber","value":41.5}),
+            json!({"type":"AstExprConstantNumber","value":49}),
+        ] {
+            let f = dedicated_move(index);
+            assert!(classifier(Some(41)).classify_ded(2, 7, &f).is_err());
+        }
+        let mut write = dedicated_move(json!({"type":"AstExprConstantNumber","value":41}));
+        write["body"]["body"][0]["body"].as_array_mut().unwrap().push(json!({
+            "type":"AstStatAssign","vars":[{"type":"AstExprIndexExpr","expr":local("rec"),"index":{"type":"AstExprConstantNumber","value":41}}],"values":[local("part")]
+        }));
+        assert!(classifier(Some(41)).classify_ded(2, 7, &write).is_err());
+    }
+
+    #[test]
+    fn classify_part_base_rejects_record_aliases_and_invalid_layouts() {
+        let mut alias = dedicated_move(json!({"type":"AstExprConstantNumber","value":41}));
+        alias["body"]["body"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "type":"AstStatLocal","vars":[{"location":"alias"}],"values":[local("rec")]
+            }),
+        );
+        assert!(classifier(Some(41)).classify_ded(2, 7, &alias).is_err());
+
+        let f = dedicated_move(json!({"type":"AstExprConstantNumber","value":41}));
+        for base in [
+            Value::Null,
+            json!(0),
+            json!(-1),
+            json!(41.5),
+            json!(u32::MAX),
+        ] {
+            let mut classifier = classifier(None);
+            classifier.loader["part_base"] = base;
+            assert!(classifier.classify_ded(2, 7, &f).is_err());
+        }
+    }
 }

@@ -9,6 +9,74 @@ use std::sync::OnceLock;
 pub(crate) mod proofs;
 pub use proofs::compare_for_source;
 
+#[path = "fidelity_bytecode.rs"]
+mod bytecode;
+
+/// Prototype identities and signatures from luau-compile --binary -O1 -g0 -t0.
+/// This parses metadata only; it does not establish equivalence with an IR or listing.
+pub fn compiler_metadata(bytes: &[u8]) -> Result<Value> {
+    let chunk = bytecode::parse(bytes).map_err(fail)?;
+    let protos: Vec<_> = chunk.protos.iter().map(|p| {
+        let closures: BTreeMap<_, _> = p.closure_constants.iter().map(|&(k, id)| (k.to_string(), id)).collect();
+        json!({"ms":p.maxstacksize,"np":p.np,"nup":p.nup,"va":p.va,"flags":p.flags,"code":p.code,"kids":p.kids,"closure_constants":closures})
+    }).collect();
+    Ok(json!({"bytecode_version":14,"type_version":3,"main":chunk.main,"protos":protos}))
+}
+
+/// Validate a compiler receipt as diagnostic metadata. Hashes are not compiler attestations.
+pub fn validate_compiler_evidence(
+    source: &[u8],
+    binary: &[u8],
+    compilation: &Value,
+) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+
+    if compilation["ok"] != true {
+        return Err(fail("compiler evidence requires a successful compilation"));
+    }
+    if compilation["compiler_options"] != json!(["-O1", "-g0", "-t0"]) {
+        return Err(fail("unsupported or missing compiler evidence options"));
+    }
+    let listing = compilation["bytecode"]
+        .as_str()
+        .ok_or_else(|| fail("missing compiler evidence listing"))?;
+    let actual = compiler_metadata(binary)?;
+    if actual != compilation["compiler_metadata"] {
+        return Err(fail("compiler metadata differs from the supplied binary"));
+    }
+    for (key, bytes) in [
+        ("source_sha256", source),
+        ("listing_sha256", listing.as_bytes()),
+        ("binary_sha256", binary),
+    ] {
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        if compilation[key].as_str() != Some(digest.as_str()) {
+            return Err(fail(format!(
+                "missing or mismatched compiler evidence {key}"
+            )));
+        }
+    }
+    let functions = parse_luau(listing)?;
+    let count = actual["protos"].as_array().unwrap().len() as u64;
+    if !functions.keys().copied().eq(0..count) {
+        return Err(fail("compiler listing and binary function IDs differ"));
+    }
+    // shortcut: hashes bind supplied bytes, not compiler provenance or listing operands; keep diagnostic-only.
+    Ok(json!({
+        "scope":"compiler metadata only",
+        "source_compilation_attested":false,
+        "listing_operands_verified":false,
+        "semantic_equivalence_proved":false,
+        "binding":{
+            "source_sha256":compilation["source_sha256"],
+            "listing_sha256":compilation["listing_sha256"],
+            "binary_sha256":compilation["binary_sha256"],
+            "compiler_options":compilation["compiler_options"]
+        },
+        "metadata":actual
+    }))
+}
+
 /// An external report is evidence only if its strict fields and witnesses can be replayed
 /// from the same IR and compiler listing. A source digest is not an attestation.
 pub fn semantic_ids(program: &Value, listing: &str, report: &Value) -> Option<BTreeSet<u64>> {
@@ -381,16 +449,18 @@ fn orig_nodes(p: &Value, dead: &HashSet<(u64, usize)>) -> Result<Graph> {
         }
     }
     for (index, edge, next, alt) in edges {
-        let next = next.and_then(|n| starts.get(&n).copied());
-        let alt = alt.and_then(|n| starts.get(&n).copied());
+        let target = |id: Option<u64>| {
+            id.and_then(|n| starts.get(&n).copied())
+                .ok_or_else(|| fail("original CFG edge names a missing record"))
+        };
         match edge {
             "ret" => {}
-            "jump" => nodes[index].next = alt,
+            "jump" => nodes[index].next = Some(target(alt)?),
             "cond" => {
-                nodes[index].next = next;
-                nodes[index].alt = alt;
+                nodes[index].next = Some(target(next)?);
+                nodes[index].alt = Some(target(alt)?);
             }
-            _ => nodes[index].next = next,
+            _ => nodes[index].next = Some(target(next)?),
         }
     }
     let entry = field_id(&p["entry"]).and_then(|n| starts.get(&n).copied());
@@ -483,7 +553,12 @@ fn compiler_nodes(lines: &[String]) -> Result<Graph> {
             .captures(line)
             .ok_or_else(|| fail(format!("unparsed compiler instruction: {line}")))?;
         if let Some(label) = captures.get(1) {
-            labels.insert(label.as_str().to_owned(), insts.len());
+            if labels
+                .insert(label.as_str().to_owned(), insts.len())
+                .is_some()
+            {
+                return Err(fail("duplicate compiler branch label"));
+            }
         }
         insts.push((captures[2].to_owned(), captures[3].to_owned(), line));
     }
@@ -540,12 +615,15 @@ fn compiler_nodes(lines: &[String]) -> Result<Graph> {
                     .map_err(|_| fail("invalid LOADN value"))?)
             )),
             "LOADB" => {
-                if let Some(offset) = toks
-                    .get(2)
-                    .and_then(|s| s.strip_prefix('+'))
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    target = i.checked_add(1 + offset).filter(|v| *v < insts.len());
+                if let Some(skip) = toks.get(2) {
+                    let offset = skip
+                        .strip_prefix('+')
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .ok_or_else(|| fail("invalid compiler LOADB skip"))?;
+                    target = i
+                        .checked_add(1)
+                        .and_then(|pc| pc.checked_add(offset))
+                        .filter(|v| *v < insts.len());
                     edge = "jump";
                 }
                 Some(format!("LB:{}", operand(1)?))
@@ -663,6 +741,14 @@ fn compiler_nodes(lines: &[String]) -> Result<Graph> {
                 }
             }
         };
+        if matches!(edge, "jump" | "cond") && target.is_none() {
+            return Err(fail(format!("compiler CFG edge has no target: {line}")));
+        }
+        if matches!(edge, "seq" | "cond") && next.is_none() {
+            return Err(fail(format!(
+                "compiler CFG falls past the final instruction: {line}"
+            )));
+        }
         nodes.push(Node {
             tok,
             next: match edge {
@@ -1735,8 +1821,145 @@ pub fn compare(program: &Value, bytecode_text: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
+mod compiler_evidence_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn sha(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn fixture() -> (&'static [u8], Value) {
+        // One vararg root returning no values, serialized from the official v14 format.
+        let binary: &[u8] = &[
+            14, 3, 0, 0, 1, 18, 1, 0, 0, 1, 0, 0, 1, 22, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let listing = "Function 0 (??):\nRETURN R0 0\n";
+        let compilation = json!({
+            "ok":true,
+            "bytecode":listing,
+            "compiler_metadata":compiler_metadata(binary).unwrap(),
+            "source_sha256":sha(b"return"),
+            "listing_sha256":sha(listing.as_bytes()),
+            "binary_sha256":sha(binary),
+            "compiler_options":["-O1","-g0","-t0"]
+        });
+        (binary, compilation)
+    }
+
+    #[test]
+    fn fidelity_compiler_evidence_retains_diagnostic_scope() {
+        let (binary, compilation) = fixture();
+        let evidence = validate_compiler_evidence(b"return", binary, &compilation).unwrap();
+        assert_eq!(evidence["scope"], "compiler metadata only");
+        assert_eq!(evidence["source_compilation_attested"], false);
+        assert_eq!(evidence["listing_operands_verified"], false);
+        assert_eq!(evidence["semantic_equivalence_proved"], false);
+        assert_eq!(evidence["metadata"]["protos"][0]["np"], 0);
+        assert_eq!(evidence["metadata"]["protos"][0]["nup"], 0);
+        assert_eq!(evidence["metadata"]["protos"][0]["va"], true);
+        assert!(semantic_ids(
+            &json!({}),
+            compilation["bytecode"].as_str().unwrap(),
+            &evidence
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn fidelity_compiler_evidence_rejects_missing_or_substituted_bindings() {
+        let (binary, compilation) = fixture();
+        for key in [
+            "source_sha256",
+            "listing_sha256",
+            "binary_sha256",
+            "compiler_options",
+            "compiler_metadata",
+            "bytecode",
+            "ok",
+        ] {
+            let mut missing = compilation.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(validate_compiler_evidence(b"return", binary, &missing).is_err());
+            let mut changed = compilation.clone();
+            changed[key] = json!("0");
+            assert!(validate_compiler_evidence(b"return", binary, &changed).is_err());
+        }
+        assert!(validate_compiler_evidence(b"return 1", binary, &compilation).is_err());
+        assert!(validate_compiler_evidence(b"return", &[], &compilation).is_err());
+    }
+
+    #[test]
+    fn fidelity_compiler_evidence_replays_metadata_and_checks_function_ids() {
+        let (binary, compilation) = fixture();
+        let mut forged = compilation.clone();
+        forged["compiler_metadata"]["protos"][0]["np"] = json!(1);
+        assert!(validate_compiler_evidence(b"return", binary, &forged).is_err());
+
+        let wrong_listing = "Function 1 (??):\nRETURN R0 0\n";
+        let mut forged = compilation.clone();
+        forged["bytecode"] = json!(wrong_listing);
+        assert!(validate_compiler_evidence(b"return", binary, &forged).is_err());
+        forged["listing_sha256"] = json!(sha(wrong_listing.as_bytes()));
+        assert!(validate_compiler_evidence(b"return", binary, &forged).is_err());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn returning_proto() -> Value {
+        json!({"entry":0,"decoded":{"0":{"kind":"RETURN","ins":[],"ctrl":["RETURN",{"A":0,"B":1,"C":0,"rf":0,"aux":0}],"nxt":null,"alt":null}}})
+    }
+
+    #[test]
+    fn fidelity_compiler_cfg_rejects_missing_branch_targets() {
+        for op in ["JUMP", "JUMPIF R0", "FORGPREP R0", "FORGLOOP R0"] {
+            let line = if op == "FORGLOOP R0" {
+                format!("{op} L99 1")
+            } else {
+                format!("{op} L99")
+            };
+            assert!(
+                helper_flow_matches(&returning_proto(), &[line, "RETURN R0 0".into()]).is_err()
+            );
+        }
+        assert!(helper_flow_matches(
+            &returning_proto(),
+            &["LOADB R0 0 +9".into(), "RETURN R0 0".into()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fidelity_compiler_cfg_rejects_duplicate_branch_labels() {
+        assert!(helper_flow_matches(
+            &returning_proto(),
+            &["L0: JUMP L0".into(), "L0: RETURN R0 0".into()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fidelity_compiler_cfg_rejects_missing_fallthrough() {
+        for line in ["GETUPVAL R0 U0", "L0: JUMPIF R0 L0"] {
+            assert!(helper_flow_matches(&returning_proto(), &[line.into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn fidelity_original_cfg_rejects_missing_branch_targets() {
+        let mut p = returning_proto();
+        p["decoded"]["0"]["ctrl"] = json!(["JUMPIF", {"A":0,"B":0,"C":0,"rf":0,"aux":0}]);
+        p["decoded"]["0"]["nxt"] = json!(0);
+        p["decoded"]["0"]["alt"] = json!(99);
+        assert!(helper_flow_matches(&p, &["RETURN R0 0".into()]).is_err());
+        p["decoded"]["0"]["alt"] = json!(0);
+        p["decoded"]["0"]["nxt"] = Value::Null;
+        assert!(helper_flow_matches(&p, &["RETURN R0 0".into()]).is_err());
+    }
+
     #[test]
     fn control_bytes_and_annotations() {
         assert_eq!(sstr(b"a\x01\x1fb\n\t"), "a\\x01\\x1Fb\\x0A\\x09");

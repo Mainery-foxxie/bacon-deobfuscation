@@ -58,10 +58,22 @@ pub fn unsupported(msg: impl Into<String>) -> VmError {
     VmError::Unsupported(msg.into())
 }
 
+fn unsupported_metatable_key(key: &LuaValue) -> bool {
+    matches!(key, LuaValue::Opaque(_))
+        || matches!(key, LuaValue::Str(s) if matches!(s.as_slice(),
+            b"__index" | b"__newindex" | b"__call" | b"__namecall" | b"__iter" |
+            b"__add" | b"__sub" | b"__mul" | b"__div" | b"__idiv" | b"__mod" | b"__pow" |
+            b"__unm" | b"__len" | b"__eq" | b"__lt" | b"__le" | b"__concat" |
+            b"__tostring" | b"__type" | b"__metatable" | b"__mode" | b"__gc"
+        ))
+}
+
 #[derive(Default)]
 pub struct LuaTable {
     pub entries: Vec<(LuaValue, LuaValue)>,
     pub mt: Option<LuaValue>,
+    // shortcut: retain the mark after detachment; track live users if semantic-key reuse is needed.
+    used_as_metatable: bool,
 }
 pub struct Function {
     pub node: Value,
@@ -422,6 +434,9 @@ impl LuaValue {
         }
         if let Self::Table(t) = self {
             let mut t = t.borrow_mut();
+            if t.used_as_metatable && unsupported_metatable_key(&k) && !v.is_nil() {
+                return Err(unsupported("table metatable semantics"));
+            }
             if let Some(i) = t.entries.iter().position(|(key, _)| lua_eq(key, &k)) {
                 if v.is_nil() {
                     t.entries.remove(i);
@@ -907,7 +922,24 @@ impl Interp {
             "setmetatable" => {
                 let t = arg(0);
                 if let Table(r) = &t {
-                    r.borrow_mut().mt = Some(arg(1));
+                    match arg(1) {
+                        Nil => r.borrow_mut().mt = None,
+                        Table(mt) => {
+                            {
+                                let mut metadata = mt.borrow_mut();
+                                if metadata
+                                    .entries
+                                    .iter()
+                                    .any(|(key, _)| unsupported_metatable_key(key))
+                                {
+                                    return Err(unsupported("table metatable semantics"));
+                                }
+                                metadata.used_as_metatable = true;
+                            }
+                            r.borrow_mut().mt = Some(Table(mt));
+                        }
+                        _ => return Err(lua_error("nil or table expected")),
+                    }
                     one(t)
                 } else {
                     Err(lua_error("table expected"))
@@ -1346,8 +1378,8 @@ impl Interp {
                         u8::try_from(c as u32).map_err(|_| unsupported("AST string is not Latin1"))
                     })
                     .collect::<VmResult<Vec<_>>>()?
-            } else {
-                array(&e["value"])
+            } else if let Some(bytes) = e["value"].as_array() {
+                bytes
                     .iter()
                     .map(|v| {
                         v.as_u64()
@@ -1356,8 +1388,13 @@ impl Interp {
                             .ok_or_else(|| unsupported("invalid byte string"))
                     })
                     .collect::<VmResult<Vec<_>>>()?
+            } else {
+                return Err(unsupported("invalid byte string"));
             })),
-            "AstExprConstantBool" => Ok(Bool(e["value"].as_bool().unwrap_or(false))),
+            "AstExprConstantBool" => e["value"]
+                .as_bool()
+                .map(Bool)
+                .ok_or_else(|| unsupported("invalid boolean constant")),
             "AstExprConstantNil" => Ok(Nil),
             "AstExprGroup" | "AstExprTypeAssertion" => self.eval(&e["expr"], env),
             "AstExprGlobal" => Ok(self.global(e["global"].as_str().unwrap_or(""))),
@@ -1484,5 +1521,243 @@ mod hash_tests {
         ] {
             assert_eq!(super::md5_first(text.as_bytes()), first);
         }
+    }
+
+    #[test]
+    fn chunk_b_unmodeled_metatables_are_not_catchable_lua_results() {
+        use super::*;
+        use serde_json::json;
+        let obj = json!({"type":"AstExprLocal","local":{"location":"obj"}});
+        let field = json!({"type":"AstExprIndexName","expr":obj,"index":"missing"});
+        for (key, operation) in [
+            ("__index", json!({"type":"AstStatReturn","list":[field]})),
+            (
+                "__newindex",
+                json!({"type":"AstStatAssign","vars":[field],"values":[{"type":"AstExprConstantNumber","value":1}]}),
+            ),
+            (
+                "__call",
+                json!({"type":"AstStatReturn","list":[{"type":"AstExprCall","func":obj,"args":[]}]}),
+            ),
+            (
+                "__add",
+                json!({"type":"AstStatReturn","list":[{"type":"AstExprBinary","op":"Add","left":obj,"right":{"type":"AstExprConstantNumber","value":1}}]}),
+            ),
+        ] {
+            let protected = json!({"type":"AstExprCall","func":{"type":"AstExprGlobal","global":"pcall"},"args":[{
+                "type":"AstExprFunction","args":[],"body":{"type":"AstStatBlock","body":[
+                    {"type":"AstStatLocal","vars":[{"location":"obj"}],"values":[{
+                        "type":"AstExprCall","func":{"type":"AstExprGlobal","global":"setmetatable"},"args":[
+                            {"type":"AstExprTable","items":[]},
+                            {"type":"AstExprTable","items":[{
+                                "key":{"type":"AstExprConstantString","value":key},
+                                "value":{"type":"AstExprFunction","args":[],"body":{"type":"AstStatBlock","body":[{"type":"AstStatReturn","list":[{"type":"AstExprConstantNumber","value":17}]}]}}
+                            }]}
+                        ]}
+                    ]}, operation
+                ]}
+            }]});
+            let result = Interp::new(100).eval(&protected, &mut Env::default());
+            assert!(
+                matches!(result, Err(VmError::Unsupported(_))),
+                "{key}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_b_inert_metatable_identity_and_tags_are_preserved() {
+        use super::*;
+        use serde_json::json;
+        let mut vm = Interp::new(100);
+        let mut env = Env::default();
+        let metadata = vm
+            .eval(&json!({"type":"AstExprTable","items":[
+                {"value":{"type":"AstExprConstantNumber","value":4}},
+                {"value":{"type":"AstExprConstantNil"}},
+                {"value":{"type":"AstExprConstantNumber","value":6}},
+                {"key":{"type":"AstExprConstantString","value":"n"},"value":{"type":"AstExprConstantNumber","value":3}},
+                {"key":{"type":"AstExprConstantString","value":"__tag"},"value":{"type":"AstExprConstantString","value":"inert"}}
+            ]}), &mut env)
+            .unwrap();
+        vm.globals
+            .set(LuaValue::bytes(b"metadata"), metadata.clone())
+            .unwrap();
+        let identity = json!({"type":"AstExprBinary","op":"CompareEq",
+            "left":{"type":"AstExprCall","func":{"type":"AstExprGlobal","global":"getmetatable"},"args":[{
+                "type":"AstExprCall","func":{"type":"AstExprGlobal","global":"setmetatable"},"args":[
+                    {"type":"AstExprTable","items":[]},{"type":"AstExprGlobal","global":"metadata"}
+                ]}
+            ]},"right":{"type":"AstExprGlobal","global":"metadata"}
+        });
+        assert!(matches!(
+            vm.eval(&identity, &mut env),
+            Ok(LuaValue::Bool(true))
+        ));
+        assert!(lua_eq(
+            &metadata.get(&LuaValue::Num(1.0)).unwrap(),
+            &LuaValue::Num(4.0)
+        ));
+        assert!(metadata.get(&LuaValue::Num(2.0)).unwrap().is_nil());
+        assert!(lua_eq(
+            &metadata.get(&LuaValue::Num(3.0)).unwrap(),
+            &LuaValue::Num(6.0)
+        ));
+        assert!(lua_eq(
+            &metadata.get(&LuaValue::bytes(b"n")).unwrap(),
+            &LuaValue::Num(3.0)
+        ));
+        assert!(lua_eq(
+            &metadata.get(&LuaValue::bytes(b"__tag")).unwrap(),
+            &LuaValue::bytes(b"inert")
+        ));
+        let result = vm
+            .call(
+                vm.global("setmetatable"),
+                vec![metadata.clone(), metadata.clone()],
+            )
+            .unwrap();
+        assert!(lua_eq(&result[0], &metadata));
+        let result = vm
+            .call(vm.global("getmetatable"), vec![metadata.clone()])
+            .unwrap();
+        assert!(lua_eq(&result[0], &metadata));
+        vm.call(
+            vm.global("setmetatable"),
+            vec![metadata.clone(), LuaValue::Nil],
+        )
+        .unwrap();
+        assert!(vm.call(vm.global("getmetatable"), vec![metadata]).unwrap()[0].is_nil());
+    }
+
+    #[test]
+    fn chunk_b_inert_metatable_aliases_cannot_add_semantic_keys() {
+        use super::*;
+        use serde_json::json;
+        for key in [
+            "__index",
+            "__newindex",
+            "__call",
+            "__add",
+            "__eq",
+            "__iter",
+            "__metatable",
+            "__mode",
+        ] {
+            let mut vm = Interp::new(100);
+            let metadata = LuaValue::table();
+            let object = LuaValue::table();
+            vm.call(
+                vm.global("setmetatable"),
+                vec![object.clone(), metadata.clone()],
+            )
+            .unwrap();
+            vm.globals
+                .set(LuaValue::bytes(b"alias"), metadata.clone())
+                .unwrap();
+            let write = json!({"type":"AstStatAssign","vars":[{
+                "type":"AstExprIndexName","expr":{"type":"AstExprGlobal","global":"alias"},"index":key
+            }],"values":[{"type":"AstExprConstantNumber","value":1}]});
+            assert!(
+                matches!(
+                    vm.exec_stat(&write, &mut Env::default()),
+                    Err(VmError::Unsupported(_))
+                ),
+                "{key}"
+            );
+            let raw = json!({"type":"AstExprCall","func":{"type":"AstExprGlobal","global":"pcall"},"args":[
+                {"type":"AstExprGlobal","global":"rawset"},{"type":"AstExprGlobal","global":"alias"},
+                {"type":"AstExprConstantString","value":key},{"type":"AstExprConstantNumber","value":1}
+            ]});
+            assert!(
+                matches!(
+                    vm.eval(&raw, &mut Env::default()),
+                    Err(VmError::Unsupported(_))
+                ),
+                "{key}"
+            );
+            assert!(metadata
+                .get(&LuaValue::bytes(key.as_bytes()))
+                .unwrap()
+                .is_nil());
+            let result = vm.call(vm.global("getmetatable"), vec![object]).unwrap();
+            assert!(lua_eq(&result[0], &metadata));
+            metadata
+                .set(LuaValue::bytes(b"__tag"), LuaValue::Num(7.0))
+                .unwrap();
+            metadata
+                .set(LuaValue::bytes(key.as_bytes()), LuaValue::Nil)
+                .unwrap();
+        }
+        for attach_first in [false, true] {
+            let mut vm = Interp::new(100);
+            let metadata = LuaValue::table();
+            let object = LuaValue::table();
+            if attach_first {
+                vm.call(
+                    vm.global("setmetatable"),
+                    vec![object.clone(), metadata.clone()],
+                )
+                .unwrap();
+            }
+            let result = metadata.set(
+                LuaValue::opaque(vec!["unknown key".into()]),
+                LuaValue::Num(1.0),
+            );
+            if attach_first {
+                assert!(matches!(result, Err(VmError::Unsupported(_))));
+            } else {
+                result.unwrap();
+                assert!(matches!(
+                    vm.call(vm.global("setmetatable"), vec![object, metadata]),
+                    Err(VmError::Unsupported(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_b_invalid_metatables_still_raise_lua_errors() {
+        use super::*;
+        let mut vm = Interp::new(100);
+        let result = vm
+            .call(
+                vm.global("pcall"),
+                vec![
+                    vm.global("setmetatable"),
+                    LuaValue::table(),
+                    LuaValue::Num(1.0),
+                ],
+            )
+            .unwrap();
+        assert!(matches!(result.first(), Some(LuaValue::Bool(false))));
+    }
+
+    #[test]
+    fn chunk_b_missing_literal_values_are_unsupported() {
+        use super::*;
+        use serde_json::json;
+        let mut vm = Interp::new(100);
+        let mut env = Env::default();
+        for kind in ["AstExprConstantString", "AstExprConstantBool"] {
+            for value in [Value::Null, json!(12), json!({})] {
+                let expr = json!({"type":kind,"value":value});
+                assert!(matches!(
+                    vm.eval(&expr, &mut env),
+                    Err(VmError::Unsupported(_))
+                ));
+            }
+        }
+        for value in [json!(""), json!([])] {
+            let expr = json!({"type":"AstExprConstantString","value":value});
+            assert!(matches!(vm.eval(&expr, &mut env), Ok(LuaValue::Str(s)) if s.is_empty()));
+        }
+        assert!(matches!(
+            vm.eval(
+                &json!({"type":"AstExprConstantBool","value":false}),
+                &mut env
+            ),
+            Ok(LuaValue::Bool(false))
+        ));
     }
 }

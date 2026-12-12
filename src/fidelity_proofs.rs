@@ -245,7 +245,8 @@ pub(crate) fn compare_scoped(
             .filter_map(Value::as_u64)
             .collect::<BTreeSet<_>>()
             == compiled.keys().copied().collect();
-    let (mut proofs, mut unresolved) = (vec![], vec![]);
+    let proofs: Vec<Value> = vec![];
+    let mut unresolved = vec![];
     for &pid in candidates {
         if !report["differing"]
             .as_array()
@@ -265,11 +266,101 @@ pub(crate) fn compare_scoped(
         };
         match result {
             Ok(witness) if pid==216 && compiled.len()>1 => unresolved.push(json!({"prototype":pid,"function":fid,"region_witness":witness,"reason":"Only the false-seeded region is proved for corresponding incoming values. Transitive capture origins, the compiled function signature, and full operands on remaining paths are not established by the text comparison."})),
-            Ok(proof) => proofs.push(json!({"prototype":pid,"function":fid,"proofs":[proof]})),
+            Ok(witness) => unresolved.push(json!({"prototype":pid,"function":fid,"body_witness":witness,"reason":"The instruction-body witness does not establish the compiled function signature (parameter, vararg and upvalue counts). Text function headers and observed register use do not supply that metadata."})),
             Err(reason) => unresolved.push(json!({"prototype":pid,"function":fid,"reason":reason})),
         }
     }
     report["semantic_equivalent"] = json!(proofs);
     report["semantic_unresolved"] = json!(unresolved);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(op: &str, a: i64, b: i64, c: i64, rf: i64, next: Option<u64>) -> Value {
+        let instruction = json!([op, {"A":a,"B":b,"C":c,"rf":rf,"aux":0}]);
+        let control = matches!(op, "RETURN" | "JUMPIF");
+        json!({"kind":op,"ins":if control {json!([])} else {json!([instruction.clone()])},"ctrl":if control {instruction} else {Value::Null},"nxt":next.unwrap_or(NONE_ID),"alt":NONE_ID})
+    }
+
+    fn closure_program() -> Value {
+        json!({"main":1,"protos":{
+            "0":{"idx":0,"np":0,"nup":1,"ms":3,"va":false,"entry":0,"rs":1,"nrec":0,"consts":{},"kids":[],"decoded":{
+                "0":record("GETUPVAL",0,0,0,0,Some(1)),
+                "1":record("RETURN",0,2,0,0,None)
+            }},
+            "1":{"idx":1,"np":0,"nup":0,"ms":3,"va":true,"entry":0,"rs":1,"nrec":0,"consts":{},"kids":[0],"decoded":{
+                "0":record("GETVARARGS",0,2,0,0,Some(1)),
+                "1":record("NOT",0,0,0,0,Some(2)),
+                "2":record("NEWCLOSURE",1,0,0,0,Some(3)),
+                "3":record("CAPTURE",1,0,0,0,Some(4)),
+                "4":record("CALL",1,1,0,0,Some(5)),
+                "5":record("CLOSEUPVALS",0,0,0,0,Some(6)),
+                "6":record("RETURN",1,0,0,0,None)
+            }}
+        }})
+    }
+
+    #[test]
+    fn fidelity_unavailable_signature_keeps_closure_witness_unresolved() {
+        let listing = "Function 0 (??):\nGETUPVAL R0 U0\nRETURN R0 1\n\nFunction 1 (??):\nK0: function\nGETVARARGS R0 1\nNOT R1 R0\nDUPCLOSURE R2 K0 []\nCAPTURE VAL R1\nCALL R2 0 -1\nRETURN R2 -1\n";
+        let program = closure_program();
+        for proto in program["protos"].as_object().unwrap().values() {
+            Proto::parse(proto).expect("closure fixture must be valid normalized IR");
+        }
+        let report = compare_scoped(&program, listing, &[1]).unwrap();
+        assert_eq!(report["differing"], json!([1]));
+        assert_eq!(report["semantic_equivalent"], json!([]));
+        assert_eq!(report["semantic_unresolved"][0]["prototype"], 1);
+        assert_eq!(
+            report["semantic_unresolved"][0]["body_witness"]["kind"], "closure-allocation",
+            "{report}"
+        );
+        assert!(
+            report["semantic_unresolved"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("signature"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn fidelity_unavailable_signature_keeps_accumulator_witness_unresolved() {
+        let mut program = json!({"main":0,"protos":{"0":{
+            "idx":0,"np":0,"nup":0,"ms":3,"va":true,"entry":0,"rs":1,"nrec":0,"consts":{},"kids":[],"decoded":{
+                "0":record("GETVARARGS",0,2,0,0,Some(1)),
+                "1":record("LOADB",1,0,0,0,Some(2)),
+                "2":record("JUMPIF",1,0,0,0,Some(3)),
+                "3":record("MOVE",1,0,0,0,Some(4)),
+                "4":record("CALL",1,1,2,0,Some(5)),
+                "5":record("JUMPIF",1,0,0,0,Some(6)),
+                "6":record("MOVE",1,0,0,0,Some(7)),
+                "7":record("CALL",1,1,2,0,Some(8)),
+                "8":record("RETURN",1,2,0,0,None)
+            }
+        }}});
+        program["protos"]["0"]["decoded"]["2"]["alt"] = json!(5);
+        program["protos"]["0"]["decoded"]["5"]["alt"] = json!(8);
+        let listing = "Function 0 (??):\nGETVARARGS R0 1\nMOVE R1 R0\nCALL R1 0 1\nJUMPIF R1 L0\nMOVE R1 R0\nCALL R1 0 1\nL0: RETURN R1 1\n";
+        Proto::parse(&program["protos"]["0"])
+            .expect("accumulator fixture must be valid normalized IR");
+        let report = compare_scoped(&program, listing, &[0]).unwrap();
+        assert_eq!(report["differing"], json!([0]));
+        assert_eq!(report["semantic_equivalent"], json!([]));
+        assert_eq!(report["semantic_unresolved"][0]["prototype"], 0);
+        assert_eq!(
+            report["semantic_unresolved"][0]["body_witness"]["kind"], "false-seed-short-circuit",
+            "{report}"
+        );
+        assert!(
+            report["semantic_unresolved"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("signature"),
+            "{report}"
+        );
+    }
 }

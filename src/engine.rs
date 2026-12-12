@@ -6,6 +6,7 @@ use crate::{
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -112,15 +113,38 @@ fn layout_permutations(layout: &Value) -> Result<Vec<String>> {
     Ok(remarks)
 }
 
-fn clean_tool_command(name: &str) -> Result<Command> {
-    let mut command = Command::new(astutil::find_bin(name)?);
+fn clean_tool_command(compiler: &std::path::Path) -> Command {
+    let mut command = Command::new(compiler);
     command.env_clear().stdin(Stdio::null());
     for key in ["PATH", "SYSTEMROOT", "LANG", "LC_ALL"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
     }
-    Ok(command)
+    command
+}
+
+fn add_compiler_metadata(checked: &mut Value, source: &[u8], binary: Result<process::Capture>) {
+    let evidence = (|| {
+        let binary = binary?;
+        if binary.status != "ok" || binary.code != Some(0) {
+            return Err(Error::new(
+                "verify",
+                format!("binary compiler {} (exit {:?})", binary.status, binary.code),
+            ));
+        }
+        checked["binary_sha256"] = json!(format!("{:x}", Sha256::digest(&binary.out)));
+        checked["compiler_metadata"] = fidelity::compiler_metadata(&binary.out)?;
+        fidelity::validate_compiler_evidence(source, &binary.out, checked)
+    })();
+    match evidence {
+        Ok(evidence) => checked["compiler_evidence"] = evidence,
+        Err(error) => {
+            checked["compiler_metadata"] = Value::Null;
+            checked["compiler_evidence"] = Value::Null;
+            checked["compiler_metadata_error"] = json!(messages::scrub(&error.message));
+        }
+    }
 }
 
 pub fn compile_check(text: &str) -> Result<Value> {
@@ -130,22 +154,36 @@ pub fn compile_check(text: &str) -> Result<Value> {
         .tempfile()?;
     source.write_all(text.as_bytes())?;
     source.flush()?;
-    let mut command = clean_tool_command("luau-compile")?;
+    let compiler = astutil::find_bin("luau-compile")?;
+    let options = ["-O1", "-g0", "-t0"];
+    let limits = process::Limits {
+        timeout: Duration::from_secs(60),
+        memory_mb: 1024,
+        cpu_seconds: 62,
+        max_output_bytes: 128 * 1024 * 1024,
+        new_group: true,
+    };
+    let mut command = clean_tool_command(&compiler);
     command
-        .args(["--text", "-O1", "-g0", "--dump-constants"])
+        .args(options)
+        .args(["--text", "--dump-constants"])
         .arg(source.path());
-    let captured = process::capture(
-        command,
-        &process::Limits {
-            timeout: Duration::from_secs(60),
-            memory_mb: 1024,
-            cpu_seconds: 62,
-            max_output_bytes: 128 * 1024 * 1024,
-            new_group: true,
-        },
-    )?;
+    let captured = process::capture(command, &limits)?;
     if captured.status == "ok" && captured.code == Some(0) {
-        return Ok(json!({"ok":true,"message":"","bytecode":astutil::latin1(&captured.out)}));
+        let listing = astutil::latin1(&captured.out);
+        let mut checked = json!({"ok":true,"message":"","bytecode":listing,
+            "compiler":compiler,"compiler_options":options,
+            "source_sha256":format!("{:x}",Sha256::digest(text.as_bytes())),
+            "listing_sha256":format!("{:x}",Sha256::digest(listing.as_bytes())),
+            "binary_sha256":null,"compiler_metadata":null,"compiler_evidence":null,"compiler_metadata_error":null});
+        let mut binary = clean_tool_command(&compiler);
+        binary.args(options).arg("--binary").arg(source.path());
+        add_compiler_metadata(
+            &mut checked,
+            text.as_bytes(),
+            process::capture(binary, &limits),
+        );
+        return Ok(checked);
     }
     let stderr = astutil::latin1(&captured.err);
     if stderr.contains("Exceeded allowed recursion depth") {
@@ -153,11 +191,12 @@ pub fn compile_check(text: &str) -> Result<Value> {
             json!({"ok":null,"message":"compile check unavailable: compiler recursion-depth limit","bytecode":null}),
         );
     }
-    static SYNTAX: OnceLock<Regex> = OnceLock::new();
-    let syntax = SYNTAX.get_or_init(|| {
-        Regex::new(r"\(\d+,\s*\d+\):\s*SyntaxError:").expect("constant syntax pattern")
+    static SOURCE_ERROR: OnceLock<Regex> = OnceLock::new();
+    let source_error = SOURCE_ERROR.get_or_init(|| {
+        Regex::new(r"\(\d+,\s*\d+\):\s*(?:Syntax|Compile)Error:")
+            .expect("constant compiler diagnostic pattern")
     });
-    if captured.code == Some(1) && syntax.is_match(&stderr) {
+    if captured.code == Some(1) && source_error.is_match(&stderr) {
         let scrubbed = messages::scrub(
             &stderr.replace(&source.path().to_string_lossy().to_string(), "<script>"),
         );
@@ -479,33 +518,50 @@ fn add_fidelity(info: &mut Value, program: &Value, report: &Value, listing: &str
     };
     let trustworthy = !scoped || replay.is_some();
     info["verification"]["raw_bytecode"] = json!("incomplete");
+    let Some(prototypes) = program["protos"].as_object() else {
+        return false;
+    };
+    let (Some(cosmetic_ids), Some(differing_ids)) = (
+        report["cosmetic"].as_array(),
+        report["differing"].as_array(),
+    ) else {
+        return false;
+    };
+    for ids in [cosmetic_ids, differing_ids] {
+        let unique: BTreeSet<_> = ids.iter().filter_map(Value::as_u64).collect();
+        if unique.len() != ids.len()
+            || unique
+                .iter()
+                .any(|id| !prototypes.contains_key(&id.to_string()))
+        {
+            return false;
+        }
+    }
+    if cosmetic_ids.iter().any(|id| !differing_ids.contains(id)) {
+        return false;
+    }
     let original = report["functions_orig"].as_u64().unwrap_or(0);
     let new = report["functions_new"].as_u64().unwrap_or(0);
     let cosmetic = if trustworthy {
-        report["cosmetic"].as_array().cloned().unwrap_or_default()
+        cosmetic_ids.clone()
     } else {
         vec![]
     };
-    let differing: Vec<_> = report["differing"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let differing: Vec<_> = differing_ids
+        .iter()
         .filter(|id| !cosmetic.contains(id))
         .cloned()
         .collect();
     info["fidelity"] = json!({"functions":original,"functions_recompiled":new,"identical":report["identical"],"reordered":report["reordered"],"cosmetic":cosmetic.len(),"differing":differing});
-    let Some(prototypes) = program["protos"].as_object() else {
-        return false;
-    };
     let Some(matches) = report["match"].as_object() else {
         return false;
     };
     let matched: Option<BTreeSet<String>> = matches
         .values()
         .map(|id| {
-            id.as_i64().map(|value| value.to_string()).or_else(|| {
+            id.as_u64().map(|value| value.to_string()).or_else(|| {
                 id.as_str()
-                    .and_then(|value| value.parse::<i64>().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
                     .map(|value| value.to_string())
             })
         })
@@ -697,7 +753,6 @@ pub fn run(data: &[u8], options: &Options, progress: Progress<'_>) -> Result<Out
         let image = if is_static {
             let value = static_image::decode(&layout)?;
             info["unpacking"] = json!("static");
-            use sha2::{Digest, Sha256};
             info["source_sha256"] = json!(format!("{:x}", Sha256::digest(&source)));
             value
         } else {
@@ -795,6 +850,14 @@ pub fn run(data: &[u8], options: &Options, progress: Progress<'_>) -> Result<Out
         .to_string();
     info["lines"] = json!(text.bytes().filter(|byte| *byte == b'\n').count());
     info["duplicated_blocks"] = json!(rendered["log"].as_array().map_or(0, Vec::len));
+    if let Some(count) = rendered["open_result_continuations"]
+        .as_u64()
+        .filter(|n| *n > 0)
+    {
+        info["open_result_continuations"] = json!(count);
+        info["semantic_boundaries"] = rendered["semantic_boundaries"].clone();
+        warning(&mut info, format!("{count} open-result calls use helper functions; caller environment replacement and stack reflection are unverified"));
+    }
     timings.insert("decompile".into(), seconds(step));
 
     info["verification"] = json!({"raw_syntax":"not run","delivered_syntax":"not run","raw_bytecode":"not run","raw_applies_to_delivery":!options.annotate,"fake_trace":"not run"});
@@ -1214,6 +1277,37 @@ mod tests {
     }
 
     #[test]
+    fn chunk_b_missing_comparison_evidence_never_passes_fidelity() {
+        let program = json!({"protos":{"1":{},"2":{}}});
+        let base = json!({"functions_orig":2,"functions_new":2,"identical":2,"reordered":0,"cosmetic":[],"differing":[],"match":{"1":0,"2":1}});
+        let mut info = delivery_info("incomplete");
+        assert!(add_fidelity(&mut info, &program, &base, ""));
+        assert_eq!(info["verification"]["raw_bytecode"], "passed");
+        for field in ["differing", "cosmetic"] {
+            for value in [None, Some(Value::Null), Some(json!({}))] {
+                let mut report = base.clone();
+                if let Some(value) = value {
+                    report[field] = value;
+                } else {
+                    report.as_object_mut().unwrap().remove(field);
+                }
+                let mut info = delivery_info("incomplete");
+                add_fidelity(&mut info, &program, &report, "");
+                assert_ne!(info["verification"]["raw_bytecode"], "passed", "{report}");
+            }
+        }
+        for report in [
+            json!({"functions_orig":2,"functions_new":2,"identical":0,"reordered":0,"cosmetic":[1,1],"differing":[1],"match":{"1":0,"2":1}}),
+            json!({"functions_orig":2,"functions_new":2,"identical":1,"reordered":0,"cosmetic":[1],"differing":[],"match":{"1":0,"2":1}}),
+            json!({"functions_orig":2,"functions_new":2,"identical":2,"reordered":0,"cosmetic":[],"differing":[],"match":{"1":-1,"2":1}}),
+        ] {
+            let mut info = delivery_info("incomplete");
+            add_fidelity(&mut info, &program, &report, "");
+            assert_ne!(info["verification"]["raw_bytecode"], "passed", "{report}");
+        }
+    }
+
+    #[test]
     fn semantic_equivalence_counts_toward_complete_fidelity() {
         // A two-prototype chunk: fresh reference capture of a boolean vs a reused value capture.
         let proto = |ops: &[(&str, u64, u64, u64)], kids: Vec<u64>, va: bool, up: u64| {
@@ -1241,13 +1335,21 @@ mod tests {
             .replace("Function 1 (", "Function 177 (");
         let listing = listing.as_str();
         let report = fidelity::proofs::compare_scoped(&program, listing, &[177]).unwrap();
-        let proof = &report["semantic_equivalent"][0];
+        // A body witness cannot supply the independent signatures missing from this text-only call.
+        assert_eq!(report["semantic_equivalent"], json!([]));
+        assert!(report["semantic_unresolved"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("signature"));
+        let witness = &report["semantic_unresolved"][0]["body_witness"];
+        assert_eq!(witness["kind"], "closure-allocation");
+        let proof = json!({"prototype":177,"function":177,"proofs":[witness]});
         let mut info = delivery_info("incomplete");
         assert!(add_fidelity(&mut info, &program, &report, listing));
         assert_eq!(info["verification"]["raw_bytecode"], "differences found");
-        assert_eq!(info["verification"]["raw_semantic"], "passed");
-        assert_eq!(info["fidelity"]["semantic_equivalent"], 1);
-        assert_eq!(info["fidelity"]["differing"], json!([]));
+        assert_eq!(info["verification"]["raw_semantic"], "incomplete");
+        assert_eq!(info["fidelity"]["semantic_equivalent"], 0);
+        assert_eq!(info["fidelity"]["differing"], json!([177]));
         for (key, value) in [
             ("match", json!({"0":null,"177":177})),
             ("match", json!({"0":177,"177":177})),
@@ -1285,6 +1387,7 @@ mod tests {
             ("evidence", json!({})),
         ] {
             let mut bad = report.clone();
+            bad["semantic_equivalent"] = json!([proof]);
             bad["semantic_equivalent"][0]["proofs"][0][key] = value;
             let mut info = delivery_info("incomplete");
             add_fidelity(&mut info, &program, &bad, listing);
@@ -1301,6 +1404,135 @@ mod tests {
             );
             assert!(text.contains("getconstants") && text.contains("verifyEnvironment"));
         }
+    }
+
+    #[test]
+    fn compiler_register_limit_is_a_reported_compile_failure() {
+        let mut source = (0..205)
+            .map(|i| format!("local value{i} = source()\n"))
+            .collect::<String>();
+        source.push_str("return {");
+        source.push_str(
+            &(0..205)
+                .map(|i| format!("value{i}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        source.push_str("}\n");
+        let checked = compile_check(&source).unwrap();
+        assert_eq!(checked["ok"], false, "{checked}");
+        let message = checked["message"].as_str().unwrap();
+        assert!(message.contains("CompileError:") && message.contains("limit 200"));
+        assert!(!message.contains("bgdeobf_compile_") && !message.contains("crashed"));
+        assert!(checked["bytecode"].is_null());
+    }
+
+    #[test]
+    fn chunk_b_compiler_metadata_binds_anonymous_signatures_and_parent_constants() {
+        let source = "return function(value) return function() return value end end, function(a, b, ...) return a, b, ... end";
+        let checked = compile_check(source).unwrap();
+        assert_eq!(checked["ok"], true, "{checked}");
+        let metadata = &checked["compiler_metadata"];
+        assert!(metadata.is_object(), "{checked}");
+        assert!(checked["compiler_metadata_error"].is_null());
+        let evidence = &checked["compiler_evidence"];
+        assert_eq!(evidence["scope"], "compiler metadata only");
+        assert_eq!(&evidence["metadata"], metadata);
+        for field in [
+            "source_compilation_attested",
+            "listing_operands_verified",
+            "semantic_equivalence_proved",
+        ] {
+            assert_eq!(evidence[field], false);
+        }
+        assert_eq!(checked["compiler_options"], json!(["-O1", "-g0", "-t0"]));
+        assert_eq!(
+            checked["source_sha256"],
+            format!("{:x}", Sha256::digest(source.as_bytes()))
+        );
+        let listing = checked["bytecode"].as_str().unwrap();
+        assert_eq!(
+            checked["listing_sha256"],
+            format!("{:x}", Sha256::digest(listing.as_bytes()))
+        );
+        assert_eq!(checked["binary_sha256"].as_str().unwrap().len(), 64);
+        assert!(listing.contains("DUPCLOSURE") && listing.contains("K0: function"));
+        let protos = metadata["protos"].as_array().unwrap();
+        let main = &protos[metadata["main"].as_u64().unwrap() as usize];
+        let closures = main["closure_constants"].as_object().unwrap();
+        assert_eq!(closures.len(), 2);
+        let mut targets = BTreeSet::new();
+        for (k, child) in closures {
+            assert!(listing.contains(&format!("K{k}: function")));
+            let child = child.as_u64().unwrap() as usize;
+            assert!(child < protos.len());
+            targets.insert(child);
+        }
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().any(|&id| {
+            let p = &protos[id];
+            p["np"] == 1
+                && p["nup"] == 0
+                && p["va"] == false
+                && p["kids"].as_array().unwrap().iter().any(|kid| {
+                    let leaf = &protos[kid.as_u64().unwrap() as usize];
+                    leaf["np"] == 0 && leaf["nup"] == 1 && leaf["va"] == false
+                })
+        }));
+        assert!(targets.iter().any(|&id| {
+            let p = &protos[id];
+            p["np"] == 2 && p["nup"] == 0 && p["va"] == true
+        }));
+        assert_eq!(metadata["bytecode_version"], 14);
+        assert_eq!(metadata["type_version"], 3);
+    }
+
+    #[test]
+    fn chunk_b_compiler_metadata_failure_keeps_syntax_success_without_identity() {
+        for (status, code, bytes) in [
+            ("timeout", None, vec![14, 3]),
+            ("ok", Some(1), vec![]),
+            ("ok", Some(0), vec![255, 3]),
+            ("ok", Some(0), vec![14, 3]),
+        ] {
+            let expected_hash = (status == "ok" && code == Some(0))
+                .then(|| format!("{:x}", Sha256::digest(&bytes)));
+            let mut checked = json!({"ok":true,"message":"","bytecode":"Function 0 (??):\nRETURN R0 0\n",
+                "compiler_metadata":null,"compiler_metadata_error":null,"binary_sha256":null});
+            add_compiler_metadata(
+                &mut checked,
+                b"",
+                Ok(process::Capture {
+                    out: bytes,
+                    err: vec![],
+                    status: status.into(),
+                    code,
+                    seconds: 0.0,
+                }),
+            );
+            assert_eq!(checked["ok"], true);
+            assert_eq!(checked["bytecode"], "Function 0 (??):\nRETURN R0 0\n");
+            assert_eq!(checked["binary_sha256"], json!(expected_hash));
+            assert!(checked["compiler_metadata"].is_null());
+            assert!(checked["compiler_evidence"].is_null());
+            assert!(!checked["compiler_metadata_error"]
+                .as_str()
+                .unwrap()
+                .is_empty());
+            assert!(checked["verification"].is_null());
+        }
+        let mut checked = json!({"ok":true,"compiler_metadata":null});
+        add_compiler_metadata(
+            &mut checked,
+            b"",
+            Err(Error::new("setup", "synthetic compiler unavailable")),
+        );
+        assert_eq!(checked["ok"], true);
+        assert!(checked["compiler_metadata"].is_null());
+        assert_eq!(
+            checked["compiler_metadata_error"],
+            "synthetic compiler unavailable"
+        );
     }
 
     #[test]

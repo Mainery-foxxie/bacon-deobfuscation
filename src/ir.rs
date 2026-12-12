@@ -77,6 +77,12 @@ pub enum Expr {
         args: Vec<E>,
         method: Option<String>,
     },
+    OpenCall {
+        func: E,
+        args: Vec<E>,
+        producer: E,
+        results: i64, // CALL C: zero is open, otherwise result count plus one.
+    },
     Bin(String, E, E),
     Not(E),
     Len(E),
@@ -462,6 +468,17 @@ pub fn children(x: &E) -> Vec<E> {
             a.extend(args.iter().cloned());
             a
         }
+        Expr::OpenCall {
+            func,
+            args,
+            producer,
+            ..
+        } => args
+            .iter()
+            .cloned()
+            .chain(std::iter::once(producer.clone()))
+            .chain(std::iter::once(func.clone()))
+            .collect(),
         Expr::Bin(_, l, r) => vec![l.clone(), r.clone()],
         Expr::Not(x) | Expr::Len(x) | Expr::Neg(x) | Expr::Multi(x) | Expr::Paren(x) => {
             vec![x.clone()]

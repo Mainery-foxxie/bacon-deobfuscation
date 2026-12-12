@@ -756,7 +756,9 @@ impl<'a> Analyzer<'a> {
             {
                 continue;
             }
-            let Some(frame) = self.enclosing(dispatch) else { continue };
+            let Some(frame) = self.enclosing(dispatch) else {
+                continue;
+            };
             if frame["vararg"] != true {
                 continue;
             }
@@ -772,7 +774,10 @@ impl<'a> Analyzer<'a> {
                 continue;
             }
             // A frame can contain duplicate dispatch loops; keep its first one in source order.
-            if !candidates.iter().any(|(owner, _, _, _)| same(*owner, frame)) {
+            if !candidates
+                .iter()
+                .any(|(owner, _, _, _)| same(*owner, frame))
+            {
                 candidates.push((frame, mk, module, dispatch));
             }
         }
@@ -783,41 +788,79 @@ impl<'a> Analyzer<'a> {
         }
         Ok(candidates[0])
     }
-    fn factory_reader(&self, mk: &'a Value, frame: &'a Value, dispatch: &Value) -> Option<&'a Value> {
+    fn factory_reader(
+        &self,
+        mk: &'a Value,
+        frame: &'a Value,
+        dispatch: &Value,
+    ) -> Option<&'a Value> {
         let proto = first(&mk["args"]);
-        let fetch = body(dispatch).windows(2).find(|w| array(&w[0]["vars"]).len() == 2 && array(&w[1]["vars"]).len() == 10)?;
+        let fetch = body(dispatch)
+            .windows(2)
+            .find(|w| array(&w[0]["vars"]).len() == 2 && array(&w[1]["vars"]).len() == 10)?;
         let fetch = loc_of(&unparen(first(&fetch[0]["values"]))["func"])?;
         let (fetch_decl, _) = self.decl.get(lkey(fetch))?;
-        let candidates = body(mk).windows(2).filter_map(|w| {
-            let (decl, init) = (&w[0], &w[1]);
-            let local = first(&decl["vars"]);
-            let cache_of = |v: &Value| {
-                let v = unparen(v);
-                (ty(v) == "AstExprIndexExpr" && loc_of(&v["index"]).map(lkey) == Some(lkey(proto)))
-                    .then(|| loc_of(&v["expr"]).map(lkey).map(str::to_owned)).flatten()
-            };
-            let cache = cache_of(first(&decl["values"]))?;
-            if ty(decl) != "AstStatLocal" || array(&decl["vars"]).len() != 1 || array(&decl["values"]).len() != 1
-                || ty(init) != "AstStatIf" || nil_eq(&init["condition"]).map(lkey) != Some(lkey(local)) {
-                return None;
-            }
-            let writes_back = array(&init["thenbody"]["body"]).iter().any(|s| ty(s) == "AstStatAssign"
-                && array(&s["vars"]).len() == 1 && array(&s["values"]).len() == 1
-                && cache_of(first(&s["vars"])).as_ref() == Some(&cache)
-                && loc_of(first(&s["values"])).map(lkey) == Some(lkey(local)));
-            let mut definitions = walk(mk).into_iter().filter(|(s, _)| ty(s) == "AstStatAssign"
-                && loc_of(first(&s["vars"])).map(lkey) == Some(lkey(local)));
-            let (definition, _) = definitions.next()?;
-            if !writes_back || definitions.next().is_some() || !array(&init["thenbody"]["body"]).iter().any(|s| same(s, definition))
-                || ty(unparen(first(&definition["values"]))) != "AstExprFunction" { return None; }
-            let fetch_uses_reader = walk(frame).into_iter().any(|(s, _)| {
-                let defines_fetch = same(s, fetch_decl) || ty(s) == "AstStatAssign" && loc_of(first(&s["vars"])).map(lkey) == Some(lkey(fetch));
-                let f = unparen(first(&s["values"]));
-                defines_fetch && ty(f) == "AstExprFunction" && walk(f).into_iter().any(|(c, _)| ty(c) == "AstExprCall" && loc_of(&c["func"]).map(lkey) == Some(lkey(local)))
-            });
-            fetch_uses_reader.then_some(local)
-        }).collect::<Vec<_>>();
-        match candidates.as_slice() { [reader] => Some(*reader), _ => None }
+        let candidates = body(mk)
+            .windows(2)
+            .filter_map(|w| {
+                let (decl, init) = (&w[0], &w[1]);
+                let local = first(&decl["vars"]);
+                let cache_of = |v: &Value| {
+                    let v = unparen(v);
+                    (ty(v) == "AstExprIndexExpr"
+                        && loc_of(&v["index"]).map(lkey) == Some(lkey(proto)))
+                    .then(|| loc_of(&v["expr"]).map(lkey).map(str::to_owned))
+                    .flatten()
+                };
+                let cache = cache_of(first(&decl["values"]))?;
+                if ty(decl) != "AstStatLocal"
+                    || array(&decl["vars"]).len() != 1
+                    || array(&decl["values"]).len() != 1
+                    || ty(init) != "AstStatIf"
+                    || nil_eq(&init["condition"]).map(lkey) != Some(lkey(local))
+                {
+                    return None;
+                }
+                let writes_back = array(&init["thenbody"]["body"]).iter().any(|s| {
+                    ty(s) == "AstStatAssign"
+                        && array(&s["vars"]).len() == 1
+                        && array(&s["values"]).len() == 1
+                        && cache_of(first(&s["vars"])).as_ref() == Some(&cache)
+                        && loc_of(first(&s["values"])).map(lkey) == Some(lkey(local))
+                });
+                let mut definitions = walk(mk).into_iter().filter(|(s, _)| {
+                    ty(s) == "AstStatAssign"
+                        && loc_of(first(&s["vars"])).map(lkey) == Some(lkey(local))
+                });
+                let (definition, _) = definitions.next()?;
+                if !writes_back
+                    || definitions.next().is_some()
+                    || !array(&init["thenbody"]["body"])
+                        .iter()
+                        .any(|s| same(s, definition))
+                    || ty(unparen(first(&definition["values"]))) != "AstExprFunction"
+                {
+                    return None;
+                }
+                let fetch_uses_reader = walk(frame).into_iter().any(|(s, _)| {
+                    let defines_fetch = same(s, fetch_decl)
+                        || ty(s) == "AstStatAssign"
+                            && loc_of(first(&s["vars"])).map(lkey) == Some(lkey(fetch));
+                    let f = unparen(first(&s["values"]));
+                    defines_fetch
+                        && ty(f) == "AstExprFunction"
+                        && walk(f).into_iter().any(|(c, _)| {
+                            ty(c) == "AstExprCall"
+                                && loc_of(&c["func"]).map(lkey) == Some(lkey(local))
+                        })
+                });
+                fetch_uses_reader.then_some(local)
+            })
+            .collect::<Vec<_>>();
+        match candidates.as_slice() {
+            [reader] => Some(*reader),
+            _ => None,
+        }
     }
     fn analyze_numeric(&mut self) -> Result<()> {
         let (frame, mk, module, loop_node) = self.numeric_frame()?;
@@ -826,7 +869,9 @@ impl<'a> Analyzer<'a> {
         self.loop_node = loop_node;
         self.out["layout"] = json!("numeric");
         let Some(record) = Self::lazy_member(frame, m, true) else {
-            let reader = self.factory_reader(mk, frame, loop_node).ok_or_else(|| err("numeric frame readers are incomplete"))?;
+            let reader = self
+                .factory_reader(mk, frame, loop_node)
+                .ok_or_else(|| err("numeric frame readers are incomplete"))?;
             self.set(reader, "READER")?;
             self.out["static_only"] = json!(true);
             self.numeric_format(m)?;
@@ -885,10 +930,10 @@ impl<'a> Analyzer<'a> {
     }
     fn numeric_frame_roles(&mut self, m: &Value) -> Result<()> {
         let first_fetch = body(self.loop_node).iter().find(|s| {
-                    ty(s) == "AstStatLocal"
-                        && array(&s["vars"]).len() == 2
-                        && array(&s["values"]).len() == 1
-                        && ty(unparen(first(&s["values"]))) == "AstExprCall"
+            ty(s) == "AstStatLocal"
+                && array(&s["vars"]).len() == 2
+                && array(&s["values"]).len() == 1
+                && ty(unparen(first(&s["values"]))) == "AstExprCall"
         });
         let fetch = first_fetch.ok_or_else(|| err("numeric fetch call roles not found"))?;
         let call = unparen(first(&fetch["values"]));
@@ -1316,6 +1361,246 @@ impl<'a> Analyzer<'a> {
         self.field("aot_handler", *aot.first().unwrap());
         Ok(())
     }
+    fn record_dispatch(&mut self, scope: &'a Value) -> Result<()> {
+        let nodes = walk(scope);
+        let table_reads = |semantic: &Value| -> Vec<(&'a Value, &'a Value)> {
+            let mut reads = vec![];
+            for &(n, _) in &nodes {
+                if ty(n) != "AstStatLocal" || array(&n["vars"]).len() != array(&n["values"]).len() {
+                    continue;
+                }
+                for (local, value) in array(&n["vars"]).iter().zip(array(&n["values"])) {
+                    let value = unparen(value);
+                    if ty(value) == "AstExprIndexExpr"
+                        && loc_of(&value["index"]).map(lkey) == Some(lkey(semantic))
+                    {
+                        if let Some(table) = loc_of(&value["expr"]) {
+                            reads.push((local, table));
+                        }
+                    }
+                }
+            }
+            reads
+        };
+        let semantic = nodes
+            .iter()
+            .filter_map(|(n, _)| {
+                if ty(n) != "AstStatLocal"
+                    || array(&n["vars"]).len() != 1
+                    || array(&n["values"]).len() != 1
+                {
+                    return None;
+                }
+                let slot = numeric_member(first(&n["values"]), self.local("REC"))?;
+                let local = first(&n["vars"]);
+                (slot > 0 && table_reads(local).len() == 6).then_some((local, slot))
+            })
+            .collect::<Vec<_>>();
+        let [(semantic, slot)] = semantic.as_slice() else {
+            return Err(err(
+                "record dispatch: no unique semantic field with six table lookups",
+            ));
+        };
+        self.set(semantic, "SEM")?;
+        self.out["sem_index"] = json!(slot);
+        let mut seen = BTreeSet::new();
+        let mut tables = BTreeSet::new();
+        for (local, table) in table_reads(semantic) {
+            if !tables.insert(lkey(table)) {
+                return Err(err("record dispatch: duplicate semantic table"));
+            }
+            let mut uses = vec![];
+            for &(branch, _) in &nodes {
+                if ty(branch) != "AstStatIf" {
+                    continue;
+                }
+                let condition = unparen(&branch["condition"]);
+                let selected = if nil_eq(condition).map(lkey) == Some(lkey(local))
+                    || ty(condition) == "AstExprUnary"
+                        && condition["op"] == "Not"
+                        && loc_of(&condition["expr"]).map(lkey) == Some(lkey(local))
+                {
+                    &branch["elsebody"]
+                } else if ty(condition) == "AstExprBinary"
+                    && condition["op"] == "CompareNe"
+                    && ((loc_of(&condition["left"]).map(lkey) == Some(lkey(local))
+                        && ty(unparen(&condition["right"])) == "AstExprConstantNil")
+                        || (loc_of(&condition["right"]).map(lkey) == Some(lkey(local))
+                            && ty(unparen(&condition["left"])) == "AstExprConstantNil"))
+                    || loc_of(condition).map(lkey) == Some(lkey(local))
+                {
+                    &branch["thenbody"]
+                } else {
+                    continue;
+                };
+                if ty(selected) != "AstStatBlock" {
+                    continue;
+                }
+                for (statement, _) in walk(selected) {
+                    if ty(statement) == "AstStatFor" {
+                        let limit = unparen(&statement["to"]);
+                        if ty(limit) == "AstExprUnary"
+                            && limit["op"] == "Len"
+                            && loc_of(&limit["expr"]).map(lkey) == Some(lkey(local))
+                        {
+                            uses.push(("P1", selected, statement));
+                        }
+                        continue;
+                    }
+                    let values = match ty(statement) {
+                        "AstStatReturn" => array(&statement["list"]),
+                        "AstStatAssign" => array(&statement["values"]),
+                        "AstStatExpr" => std::slice::from_ref(&statement["expr"]),
+                        _ => continue,
+                    };
+                    if values.len() != 1 {
+                        continue;
+                    }
+                    let call = unparen(&values[0]);
+                    if ty(call) != "AstExprCall"
+                        || loc_of(&call["func"]).map(lkey) != Some(lkey(local))
+                    {
+                        continue;
+                    }
+                    let args = array(&call["args"]);
+                    if !["REC", "FUSED"]
+                        .iter()
+                        .all(|role| args.iter().any(|v| self.role(v) == Some(*role)))
+                    {
+                        return Err(err(
+                            "record dispatch: dedicated call lacks record/reader roles",
+                        ));
+                    }
+                    let targets = array(&statement["vars"]);
+                    let role = match ty(statement) {
+                        "AstStatReturn" => "D1",
+                        "AstStatExpr" => "D5",
+                        "AstStatAssign"
+                            if targets.len() == 2
+                                && self.role(&targets[0]) == Some("NXT")
+                                && self.role(&targets[1]) == Some("TOP") =>
+                        {
+                            "D4"
+                        }
+                        "AstStatAssign"
+                            if targets.len() == 1 && self.role(&targets[0]) == Some("TOP") =>
+                        {
+                            if args.iter().any(|v| self.role(v) == Some("ENV")) {
+                                "D2"
+                            } else {
+                                "D3"
+                            }
+                        }
+                        _ => return Err(err("record dispatch: unsupported dedicated call result")),
+                    };
+                    uses.push((role, selected, call));
+                }
+            }
+            let [(role, branch, use_node)] = uses.as_slice() else {
+                return Err(err("record dispatch: semantic table use is ambiguous"));
+            };
+            if !seen.insert(*role) {
+                return Err(err("record dispatch: duplicate table role"));
+            }
+            self.set(table, role)?;
+            let value_role = if *role == "P1" {
+                "PATV".into()
+            } else {
+                format!("{role}V")
+            };
+            self.set(local, &value_role)?;
+            self.branches.insert(
+                if *role == "P1" {
+                    "PAT".into()
+                } else {
+                    value_role
+                },
+                branch,
+            );
+            let fallbacks = nodes
+                .iter()
+                .filter_map(|(n, _)| {
+                    if ty(n) != "AstStatAssign"
+                        || array(&n["vars"]).len() != 1
+                        || array(&n["values"]).len() != 1
+                        || loc_of(first(&n["vars"])).map(lkey) != Some(lkey(local))
+                    {
+                        return None;
+                    }
+                    Some(unparen(first(&n["values"])))
+                })
+                .collect::<Vec<_>>();
+            if matches!(*role, "D5" | "P1") {
+                let [fallback] = fallbacks.as_slice() else {
+                    return Err(err("record dispatch: no unique scoped table fallback"));
+                };
+                let key = unparen(&fallback["index"]);
+                if ty(fallback) != "AstExprIndexExpr"
+                    || ty(key) != "AstExprBinary"
+                    || key["op"] != "Add"
+                    || !(loc_of(&key["left"]).map(lkey) == Some(lkey(semantic))
+                        || loc_of(&key["right"]).map(lkey) == Some(lkey(semantic)))
+                {
+                    return Err(err(
+                        "record dispatch: scoped key does not add the semantic field",
+                    ));
+                }
+                self.set_opt(
+                    loc_of(&fallback["expr"]),
+                    if *role == "D5" { "D6" } else { "P2" },
+                )?;
+            } else if !fallbacks.is_empty() {
+                return Err(err(
+                    "record dispatch: unexpected semantic table reassignment",
+                ));
+            }
+            if *role == "P1" {
+                self.pattern_part_base(use_node)?;
+            }
+        }
+        if seen != ["D1", "D2", "D3", "D4", "D5", "P1"].into_iter().collect() {
+            return Err(err("record dispatch: dedicated table roles are incomplete"));
+        }
+        Ok(())
+    }
+    fn pattern_part_base(&mut self, pattern: &Value) -> Result<()> {
+        if ty(pattern) != "AstStatFor"
+            || const_num(&pattern["from"]) != Some(1.0)
+            || (!pattern["step"].is_null() && const_num(&pattern["step"]) != Some(1.0))
+        {
+            return Err(err(
+                "record dispatch: pattern loop does not enumerate consecutive parts",
+            ));
+        }
+        let mut bases = BTreeSet::new();
+        for (n, _) in walk(&pattern["body"]) {
+            if ty(n) != "AstExprIndexExpr" || self.role(&n["expr"]) != Some("REC") {
+                continue;
+            }
+            let index = unparen(&n["index"]);
+            if ty(index) != "AstExprBinary" || index["op"] != "Add" {
+                return Err(err("record dispatch: pattern part index is not affine"));
+            }
+            let offset = if loc_of(&index["left"]).map(lkey) == Some(lkey(&pattern["var"])) {
+                const_num(&index["right"])
+            } else if loc_of(&index["right"]).map(lkey) == Some(lkey(&pattern["var"])) {
+                const_num(&index["left"])
+            } else {
+                None
+            };
+            let base = offset
+                .and_then(int)
+                .and_then(|v| v.checked_add(1))
+                .filter(|v| *v > 10 && Some(*v) != self.out["sem_index"].as_i64())
+                .ok_or_else(|| err("record dispatch: invalid or overlapping part base"))?;
+            bases.insert(base);
+        }
+        if bases.len() != 1 {
+            return Err(err("record dispatch: no unique pattern part base"));
+        }
+        self.out["part_base"] = json!(*bases.first().unwrap());
+        Ok(())
+    }
     fn analyze_loop(&mut self) -> Result<()> {
         let lb = body(self.loop_node);
         let i = lb
@@ -1402,6 +1687,8 @@ impl<'a> Analyzer<'a> {
         let v = unparen(first(&first(&p2["thenbody"]["body"])["values"]));
         self.set_opt(loc_of(&v["expr"]), "P2")?;
         self.dispatch(lb.get(j + 9).unwrap_or(&NIL))?;
+        let pattern = self.branches["PAT"];
+        self.pattern_part_base(first(&pattern["body"]))?;
         Ok(())
     }
     fn dispatch(&mut self, s: &'a Value) -> Result<()> {
@@ -1680,7 +1967,11 @@ impl<'a> Analyzer<'a> {
         ] {
             // SIMPLEF deliberately uses the last assignment; the other readers use the first.
             let f = {
-                let scope = if self.out["static_only"] == true { self.mk } else { self.frame };
+                let scope = if self.out["static_only"] == true {
+                    self.mk
+                } else {
+                    self.frame
+                };
                 let mut functions = walk(scope).into_iter().filter_map(|(n, _)| {
                     let v = unparen(first(&n["values"]));
                     (ty(n) == "AstStatAssign"

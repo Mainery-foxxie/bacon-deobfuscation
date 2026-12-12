@@ -114,7 +114,7 @@ fn numeric_fixture() -> Vec<u8> {
     );
     s = s.replace(
         "if op == 20 then",
-        "if op == 20 then\n for i = 0, child[3] - 1 do local nested = proto[26][i] end",
+        "if op == 20 then\n local child = {[3] = 0}\n for i = 0, child[3] - 1 do local nested = proto[26][i] end",
     );
     let permutation="op, ef, a, b, c, rf, hf, aux, nxt, alt = rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7], rec[8], rec[9], rec[10]";
     let ladder = (0..4)
@@ -669,6 +669,68 @@ fn numeric_loader_derives_every_dump_field_and_produces_reference_dump() {
 }
 
 #[test]
+fn numeric_fixture_worker_roundtrip() {
+    use bgdeobf::{engine, fidelity, model::Options, runner, sandbox};
+    use std::time::Duration;
+
+    let source = numeric_fixture();
+    let result = runner::run(
+        &source,
+        &Options {
+            clean: false,
+            ..Default::default()
+        },
+        Duration::from_secs(120),
+        None,
+        None,
+    )
+    .unwrap();
+    let info = &result.info;
+    assert_eq!(info["protos"], 1, "{info}");
+    assert_eq!(info["records"], 7, "{info}");
+    for check in ["raw_syntax", "delivered_syntax", "raw_bytecode"] {
+        assert_eq!(info["verification"][check], "passed", "{info}");
+    }
+    assert_eq!(info["verification"]["raw_applies_to_delivery"], true);
+    assert_eq!(info["fidelity"]["functions"], 1, "{info}");
+    assert_eq!(info["fidelity"]["functions_recompiled"], 1, "{info}");
+    assert_eq!(info["fidelity"]["differing"], json!([]), "{info}");
+    assert_eq!(
+        info["fidelity"]["identical"].as_u64().unwrap()
+            + info["fidelity"]["reordered"].as_u64().unwrap()
+            + info["fidelity"]["cosmetic"].as_u64().unwrap(),
+        1,
+        "{info}"
+    );
+
+    let text = result.text.as_deref().unwrap();
+    let compiled = engine::compile_check(text).unwrap();
+    assert_eq!(compiled["ok"], true, "{compiled}");
+    let reference: Value =
+        serde_json::from_str(include_str!("fixtures/safe_vm_reference.json")).unwrap();
+    let report = fidelity::compare(
+        &reference["program"],
+        compiled["bytecode"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["functions_orig"], 1, "{report}");
+    assert_eq!(report["functions_new"], 1, "{report}");
+    assert_eq!(report["match"], json!({"0": 0}), "{report}");
+    assert_eq!(report["differing"], json!([]), "{report}");
+
+    for script in [std::str::from_utf8(&source).unwrap(), text] {
+        let wrapped =
+            format!("local value = (function()\n{script}\nend)()\nprint(\"returned\", value)\n");
+        let output =
+            sandbox::run_luau(wrapped.as_bytes(), Duration::from_secs(10), 256, 1).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap().replace("\r\n", "\n"),
+            "safe fixture\t41\nreturned\t41\n"
+        );
+    }
+}
+
+#[test]
 fn named_frame_initialization_preserves_junk_edge_mixing() {
     let source = include_str!("samples/safe_vm.lua")
         .replace(
@@ -1104,6 +1166,7 @@ print("handler kept: "..tostring(__RL.PROTOS[1].aotHandler~=nil))
         let script = patch::TEMPLATE
             .replace("%PERM%", "{}")
             .replace("%SEMIDX%", "1")
+            .replace("%PARTBASE%", "11")
             + "\n"
             + &stand_in;
         let mut file = tempfile::Builder::new().suffix(".lua").tempfile().unwrap();

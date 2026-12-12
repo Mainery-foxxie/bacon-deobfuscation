@@ -200,6 +200,23 @@ pub(super) fn cached(root: &Value) -> Value {
                 (k.clone(), value)
             })
             .collect();
+        if ty(n) == "AstStatReturn" {
+            for (value, original) in v["list"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .zip(array(&n["list"]))
+            {
+                if ty(original) == "AstExprGroup"
+                    && matches!(ty(unparen(original)), "AstExprCall" | "AstExprVarargs")
+                {
+                    // A grouped returned call or vararg is adjusted to one result.
+                    let expression = value.take();
+                    *value = original.clone();
+                    value["expr"] = expression;
+                }
+            }
+        }
         if ty(&v) == "AstStatBlock" {
             let mut statements = array(&v["body"]).to_vec();
             let mut i = 0;
@@ -318,7 +335,7 @@ pub(super) fn cached(root: &Value) -> Value {
             });
         }
         if ty(&v) == "AstStatIf" {
-            if v["condition"]["type"] == "AstExprUnary" && v["condition"]["op"] == "Not" {
+            while v["condition"]["type"] == "AstExprUnary" && v["condition"]["op"] == "Not" {
                 let inner = &v["condition"]["expr"];
                 if ty(inner) == "AstExprBinary" {
                     let op = match inner["op"].as_str() {
@@ -332,9 +349,13 @@ pub(super) fn cached(root: &Value) -> Value {
                         let mut c = inner.clone();
                         c["op"] = json!(op);
                         v["condition"] = c;
+                    } else {
+                        break;
                     }
                 } else if ty(inner) == "AstExprUnary" && inner["op"] == "Not" {
                     v["condition"] = inner["expr"].clone();
+                } else {
+                    break;
                 }
             }
             if numeric(&v["condition"]["right"])
@@ -375,6 +396,12 @@ pub(super) fn cached(root: &Value) -> Value {
 
 fn expand_partitioned_controllers(root: &Value) -> Value {
     let (functions, declarations) = index(root);
+    let mut references = BTreeMap::<String, usize>::new();
+    for (n, _) in walk(root) {
+        if let Some(local) = loc_of(n).filter(|_| ty(n) == "AstExprLocal") {
+            *references.entry(lkey(local).to_owned()).or_default() += 1;
+        }
+    }
     fn substitute(n: &Value, args: &BTreeMap<String, Value>) -> Value {
         if ty(n) == "AstLocal" {
             return args.get(lkey(n)).cloned().unwrap_or_else(|| n.clone());
@@ -390,15 +417,16 @@ fn expand_partitioned_controllers(root: &Value) -> Value {
     }
     let expand = |f: &Value| -> Option<Value> {
         let statements = body(f);
-        if statements.len() != 3 || array(&f["args"]).len() < 16 {
+        if statements.len() != 3 || array(&f["args"]).len() < 16 || f["vararg"] != false {
             return None;
         }
         let fetch = &statements[0];
         let result = &statements[2];
         let value = unparen(first(&fetch["values"]));
-        let call = unparen(first(&result["list"]));
+        let call = first(&result["list"]);
         if ty(fetch) != "AstStatLocal"
             || array(&fetch["vars"]).len() != 1
+            || array(&fetch["values"]).len() != 1
             || ty(value) != "AstExprIndexExpr"
             || ty(result) != "AstStatReturn"
             || array(&result["list"]).len() != 1
@@ -416,40 +444,78 @@ fn expand_partitioned_controllers(root: &Value) -> Value {
         {
             return None;
         }
-        let selector = unparen(&value["index"]);
-        if ty(selector) != "AstExprCall"
-            || !is_in(&selector["func"], "band")
-            || const_num(nth(&selector["args"], 1)) != Some(3.0)
-            || loc_of(first(&selector["args"])).map(lkey) != Some(lkey(&params[0]))
+        // Only a nil guard on the private, nonnil helper is unreachable for a matched opcode.
+        let guard = &statements[1];
+        let condition = unparen(&guard["condition"]);
+        if ty(guard) != "AstStatIf"
+            || nil_eq(condition).map(lkey) != Some(lkey(first(&fetch["vars"])))
+            || !guard["elsebody"].is_null()
         {
             return None;
         }
-        let table = loc_of(&value["expr"])?;
-        let (decl, _) = declarations.get(lkey(table))?;
+        let selector = unparen(&value["index"]);
+        let modulo = ty(selector) == "AstExprBinary"
+            && selector["op"] == "Mod"
+            && loc_of(&selector["left"]).map(lkey) == Some(lkey(&params[0]))
+            && const_num(&selector["right"]) == Some(3.0);
+        let band = ty(selector) == "AstExprCall"
+            && selector["self"] == false
+            && is_in(&selector["func"], "band")
+            && ty(&selector["func"]["expr"]) == "AstExprGlobal"
+            && selector["func"]["expr"]["global"] == "bit32"
+            && array(&selector["args"]).len() == 2
+            && const_num(nth(&selector["args"], 1)) == Some(3.0)
+            && loc_of(first(&selector["args"])).map(lkey) == Some(lkey(&params[0]));
+        if !modulo && !band {
+            return None;
+        }
+        let count = if modulo { 3 } else { 4 };
+        let table_local = loc_of(&value["expr"])?;
+        // A sole read forbids writes, aliases, escapes and metatable changes to this constructor.
+        if references.get(lkey(table_local)) != Some(&1) {
+            return None;
+        }
+        let (decl, _) = declarations.get(lkey(table_local))?;
+        if ty(decl) != "AstStatLocal" || array(&decl["vars"]).len() != array(&decl["values"]).len()
+        {
+            return None;
+        }
         let table = array(&decl["vars"])
             .iter()
             .zip(array(&decl["values"]))
-            .find(|(p, _)| lkey(p) == lkey(table))?
+            .find(|(p, _)| lkey(p) == lkey(table_local))?
             .1;
-        let entries = table_items(unparen(table));
-        if entries.len() != 4 {
+        let table = unparen(table);
+        let entries = table_items(table);
+        if ty(table) != "AstExprTable"
+            || entries.len() != count
+            || array(&table["items"]).len() != count
+        {
             return None;
         }
+        let mut partitions = BTreeSet::new();
         let mut handlers = BTreeMap::new();
         for entry in entries {
             let partition = entry[0].as_i64()?;
+            if !(0..count as i64).contains(&partition) || !partitions.insert(partition) {
+                return None;
+            }
             let helper = if ty(unparen(&entry[1])) == "AstExprFunction" {
                 unparen(&entry[1])
             } else {
-                *functions.get(lkey(loc_of(&entry[1])?))?
+                let local = loc_of(&entry[1])?;
+                if references.get(lkey(local)) != Some(&1) {
+                    return None;
+                }
+                *functions.get(lkey(local))?
             };
-            if array(&helper["args"]).len() != params.len() {
+            if array(&helper["args"]).len() != params.len() || helper["vararg"] != false {
                 return None;
             }
             let body = body(helper);
             let dispatch = body.first()?;
             let chain = handler_chain(dispatch, first(&helper["args"])).ok()?;
-            if body[1..].iter().any(|n| ty(n) != "AstStatReturn") {
+            if chain.is_empty() || body[1..].iter().any(|n| ty(n) != "AstStatReturn") {
                 return None;
             }
             let args = array(&helper["args"])
@@ -459,7 +525,9 @@ fn expand_partitioned_controllers(root: &Value) -> Value {
                 .collect();
             for branch in chain {
                 let op = branch[0].as_i64()?;
-                if op & 3 != partition {
+                if !(0..=u32::MAX as i64).contains(&op)
+                    || (if modulo { op % 3 } else { op & 3 }) != partition
+                {
                     return None;
                 }
                 let mut block = substitute(&branch[1], &args);
@@ -473,7 +541,8 @@ fn expand_partitioned_controllers(root: &Value) -> Value {
                 }
             }
         }
-        let mut tail = json!(null);
+        // Retain the complete original wrapper for unknown, fractional and negative opcodes.
+        let mut tail = f["body"].clone();
         for (op, block) in handlers.into_iter().rev() {
             tail = json!({"type":"AstStatIf","location":f["location"],"condition":{"type":"AstExprBinary","op":"CompareEq","left":{"type":"AstExprLocal","local":params[0],"location":params[0]["location"]},"right":{"type":"AstExprConstantNumber","value":op,"location":params[0]["location"]}},"thenbody":block,"elsebody":tail});
         }
