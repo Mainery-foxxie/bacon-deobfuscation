@@ -1252,6 +1252,22 @@ mod tests {
     }
 
     #[test]
+    fn both_delivery_paths_apply_static_string_cleanup_and_keep_raw_evidence() {
+        let decoder = include_str!("../test/fixtures/cleanup_closure_decoder.lua");
+        let source = format!("{decoder}print(decode('\\001\\001',73,1))\n");
+        for is_static in [false, true] {
+            let mut text = source.clone();
+            let mut info = delivery_info("incomplete");
+            let raw = clean_delivery(&mut text, &mut info, &Options::default(), is_static, compile_check);
+            assert_eq!(raw.as_deref(), Some(source.as_str()));
+            assert!(text.contains("print(\"HI\")"), "{text}");
+            assert_eq!(info["cleaned"]["strings"], 1);
+            assert_eq!(info["verification"]["raw_bytecode"], "incomplete");
+            assert_eq!(info["verification"]["raw_applies_to_delivery"], false);
+        }
+    }
+
+    #[test]
     fn incomplete_fidelity_cannot_authorize_protection_removal() {
         let program = json!({"protos":{"1":{},"2":{}}});
         for matches in [

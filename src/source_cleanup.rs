@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
+mod constant_strings;
 
 pub(crate) fn kind(n: &Value) -> &str {
     n["type"].as_str().unwrap_or("")
@@ -277,7 +278,8 @@ impl<'a> Bindings<'a> {
     }
 }
 fn primitive(p: &[String]) -> bool {
-    p.len() == 2
+    p.len() == 1 && ["buffer", "bit32"].contains(&p[0].as_str())
+        || p.len() == 2
         && (p[0] == "bit32" && p[1] == "bxor"
             || p[0] == "buffer"
                 && [
@@ -1109,6 +1111,10 @@ fn merged_declarations(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
 }
 pub(crate) fn cleanup_helpers(source: &str, root: &Value) -> Result<(String, Value)> {
     let src = Src::new(source);
+    let (edits, counts) = constant_strings::edits(root, &src)?;
+    if !edits.is_empty() {
+        return Ok((apply(source, edits)?, counts));
+    }
     let b = Bindings::new(root);
     let (mut edits, mut counts) = shared_edits(root, &b, &src)?;
     if edits.is_empty() {
@@ -1815,6 +1821,12 @@ pub fn clean_helpers_source(source: &str, infer_names: bool) -> Result<(String, 
         let root = parse_ast(raw.as_bytes())?;
         let b = Bindings::new(&root);
         let src = Src::new(&raw);
+        let (edits, folded) = constant_strings::edits(&root, &src)?;
+        if !edits.is_empty() {
+            raw = apply(&raw, edits)?;
+            add_counts(&mut counts, &folded);
+            continue;
+        }
         let (edits, folded) = decoder_edits(&root, &b, &src)?;
         if !edits.is_empty() {
             raw = apply(&raw, edits)?;

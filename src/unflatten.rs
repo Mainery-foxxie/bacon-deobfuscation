@@ -17,9 +17,99 @@ fn writes(n: &Value, selector: &str) -> bool {
         || kind(n) == "AstStatCompoundAssign" && local_key(&n["var"]).as_deref() == Some(selector)
 }
 fn selector_xor_mask(n: &Value, selector: &str, b: &Bindings<'_>) -> Option<u32> {
+    selector_xor_mask_at(n, selector, b, 0)
+}
+fn selector_expression(n: &Value, selector: &str, b: &Bindings<'_>, depth: usize) -> Option<bool> {
+    if depth > 32 {
+        return None;
+    }
+    let n = unparen(n);
+    if local_key(n).as_deref() == Some(selector) {
+        return Some(true);
+    }
+    if let Some(key) = local_key(n) {
+        if b.writes.contains(&key) {
+            return None;
+        }
+        return selector_expression(b.values.get(&key)?, selector, b, depth + 1);
+    }
+    if state_integer(n, b, 0).is_some() {
+        return Some(false);
+    }
+    let args = if kind(n) == "AstExprBinary" && text(n, "op") == "Sub" {
+        vec![&n["left"], &n["right"]]
+    } else if kind(n) == "AstExprCall"
+        && n["self"] != true
+        && ["bor", "band", "bxor"]
+            .iter()
+            .any(|name| b.is_path(&n["func"], &["bit32", name]))
+    {
+        arr(n, "args").iter().collect()
+    } else {
+        return None;
+    };
+    let mut derived = false;
+    for arg in args {
+        derived |= selector_expression(arg, selector, b, depth + 1)?;
+    }
+    Some(derived)
+}
+fn immutable_expression<'a>(mut node: &'a Value, b: &Bindings<'a>) -> Option<&'a Value> {
+    for _ in 0..32 {
+        node = unparen(node);
+        let Some(key) = local_key(node) else {
+            return Some(node);
+        };
+        if b.writes.contains(&key) {
+            return None;
+        }
+        node = b.values.get(&key)?;
+    }
+    None
+}
+fn selector_xor_mask_at(n: &Value, selector: &str, b: &Bindings<'_>, depth: usize) -> Option<u32> {
+    if depth > 32 {
+        return None;
+    }
     let n = unparen(n);
     if local_key(n).as_deref() == Some(selector) {
         return Some(0);
+    }
+    if let Some(key) = local_key(n) {
+        if !b.writes.contains(&key) {
+            return selector_xor_mask_at(b.values.get(&key)?, selector, b, depth + 1);
+        }
+        return None;
+    }
+    // For unsigned bit32 operands, bor(a,b)-band(a,b) is exactly bxor(a,b).
+    if kind(n) == "AstExprBinary" && text(n, "op") == "Sub" {
+        let left = immutable_expression(&n["left"], b)?;
+        let right = immutable_expression(&n["right"], b)?;
+        if kind(left) != "AstExprCall"
+            || kind(right) != "AstExprCall"
+            || left["self"] == true
+            || right["self"] == true
+            || !b.is_path(&left["func"], &["bit32", "bor"])
+            || !b.is_path(&right["func"], &["bit32", "band"])
+            || arr(left, "args").len() != 2
+            || arr(right, "args").len() != 2
+        {
+            return None;
+        }
+        let part = |arg: &Value| {
+            selector_xor_mask_at(arg, selector, b, depth + 1)
+                .map(|mask| (true, mask))
+                .or_else(|| {
+                    u32::try_from(state_integer(arg, b, 0)?)
+                        .ok()
+                        .map(|n| (false, n))
+                })
+        };
+        let a = part(&left["args"][0])?;
+        let z = part(&left["args"][1])?;
+        let c = part(&right["args"][0])?;
+        let d = part(&right["args"][1])?;
+        return ((a == c && z == d || a == d && z == c) && a.0 != z.0).then_some(a.1 ^ z.1);
     }
     if kind(n) != "AstExprCall" || n["self"] == true || !b.is_path(&n["func"], &["bit32", "bxor"]) {
         return None;
@@ -31,11 +121,12 @@ fn selector_xor_mask(n: &Value, selector: &str, b: &Bindings<'_>) -> Option<u32>
     let mut found = false;
     let mut mask = 0u32;
     for arg in args {
-        if local_key(arg).as_deref() == Some(selector) {
+        if let Some(delta) = selector_xor_mask_at(arg, selector, b, depth + 1) {
             if found {
                 return None;
             }
             found = true;
+            mask ^= delta;
         } else {
             mask ^= u32::try_from(state_integer(arg, b, 0)?).ok()?;
         }
@@ -95,7 +186,7 @@ fn arms<'a>(
     block: &'a Value,
     selector: &str,
     b: &Bindings<'_>,
-) -> Option<(BTreeMap<i64, &'a Value>, u32)> {
+) -> Option<(BTreeMap<i64, &'a Value>, u32, HashSet<usize>)> {
     fn scan<'a>(
         st: &'a Value,
         selector: &str,
@@ -103,11 +194,13 @@ fn arms<'a>(
         following: bool,
         mask: &mut Option<(u32, bool)>,
         out: &mut BTreeMap<i64, &'a Value>,
+        guards: &mut HashSet<usize>,
     ) -> Option<()> {
         if kind(st) != "AstStatIf" {
             return None;
         }
         let (current_mask, state) = state_case(&st["condition"], selector, b)?;
+        guards.extend(walk(&st["condition"]).iter().map(|(n, _)| id(n)));
         let condition = unparen(&st["condition"]);
         let xor =
             local_key(&condition["left"]).is_none() && local_key(&condition["right"]).is_none();
@@ -134,11 +227,19 @@ fn arms<'a>(
             return Some(());
         }
         match kind(other) {
-            "AstStatIf" => scan(other, selector, b, following, mask, out),
+            "AstStatIf" => scan(other, selector, b, following, mask, out, guards),
             "AstStatBlock" => {
                 let body = arr(other, "body");
                 for (i, st) in body.iter().enumerate() {
-                    scan(st, selector, b, following || i + 1 < body.len(), mask, out)?;
+                    scan(
+                        st,
+                        selector,
+                        b,
+                        following || i + 1 < body.len(),
+                        mask,
+                        out,
+                        guards,
+                    )?;
                 }
                 Some(())
             }
@@ -151,10 +252,27 @@ fn arms<'a>(
     }
     let mut out = BTreeMap::new();
     let mut mask = None;
+    let mut guards = HashSet::new();
     for (i, st) in body.iter().enumerate() {
-        scan(st, selector, b, i + 1 < body.len(), &mut mask, &mut out)?;
+        if kind(st) == "AstStatLocal"
+            && arr(st, "vars").len() == 1
+            && arr(st, "values").len() == 1
+            && !b.writes.contains(&lkey(&st["vars"][0]))
+            && selector_expression(&st["values"][0], selector, b, 0) == Some(true)
+        {
+            continue;
+        }
+        scan(
+            st,
+            selector,
+            b,
+            i + 1 < body.len(),
+            &mut mask,
+            &mut out,
+            &mut guards,
+        )?;
     }
-    Some((out, mask?.0))
+    Some((out, mask?.0, guards))
 }
 fn targets_loop(n: &Value, loop_: &Value, parents: &HashMap<usize, Option<&Value>>) -> bool {
     let mut parent = parents.get(&id(n)).copied().flatten();
@@ -268,9 +386,47 @@ pub fn flatten_dispatchers(source: &str, root: &Value) -> Result<(String, usize)
         if refs.iter().any(|n| !inside.contains(&id(n))) {
             continue;
         }
-        let Some((arms, mask)) = arms(&loop_["body"], &selector, &bindings) else {
+        let mut resolved = Bindings::new(root);
+        let mut alias_statements = HashSet::new();
+        let mut aliases = HashSet::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (node, _) in walk(loop_) {
+                if kind(node) != "AstStatLocal"
+                    || arr(node, "vars").len() != 1
+                    || arr(node, "values").len() != 1
+                    || aliases.contains(&lkey(&node["vars"][0]))
+                {
+                    continue;
+                }
+                let key = lkey(&node["vars"][0]);
+                if !resolved.writes.contains(&key)
+                    && selector_expression(&node["values"][0], &selector, &resolved, 0)
+                        == Some(true)
+                {
+                    aliases.insert(key.clone());
+                    alias_statements.insert(id(node));
+                    // Use the defining expression only within this proven private dispatch loop.
+                    resolved.values.insert(key, &node["values"][0]);
+                    changed = true;
+                }
+            }
+        }
+        let Some((arms, mask, mut control_nodes)) = arms(&loop_["body"], &selector, &resolved)
+        else {
             continue;
         };
+        for (node, _) in walk(loop_) {
+            if alias_statements.contains(&id(node)) {
+                control_nodes.extend(walk(node).iter().map(|(n, _)| id(n)));
+            }
+        }
+        for arm in arms.values() {
+            if let Some(last) = arr(arm, "body").last().filter(|n| assigns(n, &selector)) {
+                control_nodes.extend(walk(last).iter().map(|(n, _)| id(n)));
+            }
+        }
         let Some(start) = logical_state(encoded_start, mask) else {
             continue;
         };
@@ -346,7 +502,7 @@ pub fn flatten_dispatchers(source: &str, root: &Value) -> Result<(String, usize)
                     .filter(|(n, _)| kind(n) == "AstExprLocal" && lkey(&n["local"]) == selector)
                     .count();
                 let Some(next) =
-                    state_transition(&last["values"][0], &selector, current, mask, &bindings)
+                    state_transition(&last["values"][0], &selector, current, mask, &resolved)
                 else {
                     valid = false;
                     break;
@@ -371,6 +527,28 @@ pub fn flatten_dispatchers(source: &str, root: &Value) -> Result<(String, usize)
         }
         // Only bodies on the proven path can observe or mutate the selector.
         let active_nodes: Vec<_> = path.iter().flat_map(|arm| walk(arm)).collect();
+        let active: HashSet<_> = active_nodes.iter().map(|(n, _)| id(n)).collect();
+        let arm_nodes: HashSet<_> = arms
+            .values()
+            .flat_map(|arm| walk(arm))
+            .map(|(n, _)| id(n))
+            .collect();
+        if aliases.iter().any(|key| {
+            resolved.refs.get(key).is_some_and(|refs| {
+                refs.iter().any(|n| {
+                    (!arm_nodes.contains(&id(n)) || active.contains(&id(n)))
+                        && !control_nodes.contains(&id(n))
+                })
+            })
+        }) {
+            continue;
+        }
+        state_reads += active_nodes
+            .iter()
+            .filter(|(n, _)| alias_statements.contains(&id(n)))
+            .flat_map(|(n, _)| walk(&n["values"][0]))
+            .filter(|(n, _)| local_key(n).as_deref() == Some(&selector))
+            .count();
         assignments += active_nodes
             .iter()
             .filter(|(n, _)| resets.contains(&id(n)))
@@ -408,6 +586,14 @@ pub fn flatten_dispatchers(source: &str, root: &Value) -> Result<(String, usize)
             let first = src.span(&statements[0])?.0;
             let last = src.span(statements.last().unwrap())?.1;
             let mut replacements = vec![];
+            for (node, _) in walk(arm) {
+                if alias_statements.contains(&id(node)) {
+                    let (a, z) = src.span(node)?;
+                    if first <= a && z <= last {
+                        replacements.push((a - first, z - first, String::new()));
+                    }
+                }
+            }
             let arm_exits: Vec<_> = exits
                 .iter()
                 .filter(|(owner, _, _)| id(owner) == id(arm))

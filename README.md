@@ -31,6 +31,12 @@ For FORGE build `ed4875be66eb`, the CLI and `!uwu` return eleven recovered helpe
 
 A field such as `{ width = argument2 }` can give the parameter the name `width`. If fields suggest conflicting names, the bot keeps the placeholder. Inferred names don't change the bytecode verification result.
 
+Default cleanup decodes recognized private string helpers, including closures
+capturing primitive aliases and constant builders using arithmetic dispatchers.
+Clock-dependent builders keep their runtime choice and any unresolved fallback.
+The bytecode report describes the raw decompile; the cleaned attachment receives
+its own syntax check. Use `--no-clean` to keep the raw output.
+
 The captured LuoBu image (`a76ace13e1d74925…`) also has a decoder. It reads all 25 functions, including both instruction formats, and preserves the generic-for callback. For an existing local copy of that earlier sample, run:
 
 ```powershell

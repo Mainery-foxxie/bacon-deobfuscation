@@ -199,6 +199,236 @@ fn decoded_strings_remain_valid_method_receivers() {
 }
 
 #[test]
+fn captured_decoder_closures_fold_literal_calls_and_keep_dynamic_uses() {
+    let decoder = include_str!("fixtures/cleanup_closure_decoder.lua");
+    let source = format!("{decoder}print(decode('\\001\\001',73,1):lower(),decode('\\001\\001',73,1))\n");
+    let (out, stats) = static_clean(&source);
+    assert_eq!(stats["strings"], 2, "{out}");
+    assert_eq!(run(&out), b"hi\tHI\n");
+    assert_eq!(run(&out), run(&source));
+    assert!(!out.contains("decode = function"), "{out}");
+    for extra in [
+        "local escaped=decode\n",
+        "cache[1]='changed'\n",
+        "local value=decode(input,73,2)\n",
+        "decode=replacement\n",
+        "readByte=replacement\n",
+        "buffer.readu8=replacement\n",
+    ] {
+        let source = format!("{decoder}{extra}return decode('\\001\\001',73,1)\n");
+        let (out, stats) = static_clean(&source);
+        assert_eq!(stats["strings"], 0, "{extra}\n{out}");
+        assert!(out.contains("decode = function"), "{extra}\n{out}");
+    }
+    let source = format!("{decoder}print(decode('\\001\\001',73,1),decode('\\002\\003',73,1))\n");
+    assert_eq!(static_clean(&source).1["strings"], 0);
+}
+
+#[test]
+fn decoder_pruning_retains_effects_in_neighboring_guards() {
+    let decoder = include_str!("fixtures/cleanup_closure_decoder.lua")
+        .replace("local buffers = buffer", "local buffers = buffer\nif buffers then print('observed') end");
+    let source = format!("{decoder}print(decode('\\001\\001',73,1))\n");
+    let (out, _) = static_clean(&source);
+    assert_eq!(run(&out), b"observed\nHI\n");
+    assert_eq!(run(&out), run(&source));
+}
+
+#[test]
+fn private_string_builders_follow_numeric_state_and_preserve_bytes() {
+    let source = r#"local function integer(value)
+ return type(value)=='number' and value>=0 and value<=2147483647 and value%1==0
+end
+local predicate=integer
+local seed=bit32.bxor(12,7)
+local result=(function()
+ local data
+ local output
+ local state=3
+ while state do
+  local selector=state*7%16
+  if selector<=6 then
+   data=buffer.fromstring('\001\001\071\179')
+   state=bit32.bxor(state,2)
+  elseif selector==14 then
+   return buffer.tostring(output)
+  elseif selector==7 then
+   output=buffer.create(buffer.len(data))
+   for offset=0,buffer.len(data)-1 do
+    local index
+    if predicate(offset) then index=bit32.bor(offset,0) else index=offset end
+    buffer.writeu8(output,index,bit32.bxor(buffer.readu8(data,offset),73,offset%256))
+   end
+   state=bit32.rrotate(bit32.lrotate(2,seed),seed)
+  end
+ end
+end)()
+print(#result,string.byte(result,1,4))
+"#;
+    let (out, stats) = static_clean(source);
+    assert_eq!(stats["strings"], 1, "{out}");
+    assert!(!out.contains("while state"), "{out}");
+    assert_eq!(run(&out), b"4\t72\t73\t12\t249\n");
+    assert_eq!(run(&out), run(source));
+    for expression in [
+        "(function() local n=buffer.create(1) buffer.writeu8(n,0,65) return buffer.tostring(n) end)()",
+        "(function() local state=1 while state do if state==1 then state=2 else return 'ready' end end end)()",
+    ] {
+        let (out, stats) = static_clean(&format!("print({expression})\n"));
+        assert_eq!(stats["strings"], 1, "{out}");
+    }
+}
+
+#[test]
+fn private_string_cleanup_retains_unknown_effects_captures_and_cycles() {
+    for expression in [
+        "(function() applicationEvent() return 'ready' end)()",
+        "(function() local state=runtimeState while state do if state==1 then return 'ready' end end end)()",
+        "(function() local state=1 while state do if state==1 then state=1 end end end)()",
+        "(function() buffer.writeu8(applicationBuffer,0,65) return 'ready' end)()",
+        "(function() local n=buffer.create(1) publish(n) return buffer.tostring(n) end)()",
+        "(function() local n=buffer.create(1) buffer.writeu8(n,2,65) return buffer.tostring(n) end)()",
+        "(function() return 'ready', 'extra' end)()",
+        "(function() return os.clock()>=0 and 'ready' or 'other' end)()",
+    ] {
+        let (out, _) = static_clean(&format!("print({expression})\n"));
+        assert!(out.contains("function()"), "{expression}\n{out}");
+    }
+}
+
+#[test]
+fn string_builders_specialize_finite_seeds_without_replacing_clock_values() {
+    let source="local seed=(os.clock()<0 and 1 or 3)\nlocal code=bit32.bxor(seed,2)\nlocal result=(function() local state=code while state do if state==1 then return buffer.tostring(buffer.fromstring('ready')) elseif state==3 then return buffer.tostring(buffer.fromstring('other')) end end end)()\nprint(result)\n";
+    let (out,counts)=static_clean(source);
+    assert!(counts["strings"].as_u64().unwrap_or(0)>0,"{out}");
+    assert!(out.contains("os.clock()<0"),"{out}");
+    assert_eq!(run(&out),b"ready\n");
+    for seed in [1,3] {
+        let source=source.replace("(os.clock()<0 and 1 or 3)",&seed.to_string());
+        let output=out.replace("(os.clock()<0 and 1 or 3)",&seed.to_string());
+        assert_eq!(run(&output),run(&source),"seed={seed}\n{output}");
+    }
+}
+
+#[test]
+fn finite_seed_string_paths_preserve_nontermination() {
+    let source="local seed=os.clock()<0 and 1 or 3\nlocal result=(function() local state=seed while state do local n=bit32.bxor(state,2) if n==1 then return buffer.tostring(buffer.fromstring('ready')) elseif n==3 then state=1 end end end)()\nprint(result)\n";
+    let (out,counts)=static_clean(source);
+    assert!(counts["strings"].as_u64().unwrap_or(0)>0,"{out}");
+    assert!(out.contains("while state"),"the unresolved branch must remain: {out}");
+    assert_eq!(run(&out),b"ready\n");
+    for code in [source,out.as_str()] {
+        let code=code.replace("os.clock()<0 and 1 or 3","1");
+        assert!(sandbox::run_luau(code.as_bytes(),Duration::from_secs(1),64,1).is_err());
+    }
+}
+
+#[test]
+fn arithmetic_dispatch_cleanup_preserves_key_validation_and_request_order() {
+    let source="local function validate(key)\n local ok,response\n local state=2\n while state do\n  local copy=state\n  local selector=bit32.bor(copy,5)-bit32.band(copy,5)\n  if selector==7 then\n   if not key or key=='' then return false end\n   local before=state\n   state=bit32.bxor(before,1)\n  elseif selector==6 then\n   ok,response=pcall(function() print('request',key) return 'true' end)\n   local before=state\n   state=bit32.bxor(before,2)\n  elseif selector==4 then\n   return ok and response=='true'\n  end\n end\nend\nprint(validate(''),validate('key'))\n";
+    let (out,counts)=static_clean(source);
+    assert_eq!(counts["states"],1,"{out}");
+    assert!(!out.contains("while state"),"{out}");
+    assert_eq!(run(&out),b"request\tkey\nfalse\ttrue\n");
+    assert_eq!(run(&out),run(source));
+    let split = source.replace("local selector=bit32.bor(copy,5)-bit32.band(copy,5)",
+        "local joined=bit32.bor(copy,5)\n  local selector=joined-bit32.band(copy,5)");
+    let (out, _) = static_clean(&split);
+    assert!(!out.contains("while state"), "{out}");
+    assert_eq!(run(&out), run(&split));
+    let decoy=split.replace("elseif selector==4 then", "elseif selector==99 then\n   local ignored=state\n   state=bit32.bxor(ignored,8)\n   state=nil\n  elseif selector==4 then");
+    let (out, stats)=static_clean(&decoy);
+    assert_eq!(stats["states"],1,"{out}");
+    assert_eq!(run(&out),b"request\tkey\nfalse\ttrue\n");
+    for replacement in ["state=nextState()","state=2","state=false"] {
+        let changed=source.replace("state=bit32.bxor(before,1)",replacement);
+        assert_eq!(static_clean(&changed).1["states"],0,"{replacement}");
+    }
+}
+
+#[test]
+fn dispatcher_alias_analysis_keeps_operations_after_state_reset() {
+    let source = "local ok=pcall(function()\n local state=1\n while state do\n  if state==1 then state=nil end\n  local copy=bit32.bxor(state,1)\n end\nend)\nprint(ok)\n";
+    let (out, _) = static_clean(source);
+    assert_eq!(run(&out), b"false\n");
+    assert_eq!(run(&out), run(source));
+}
+
+#[test]
+fn constant_string_analysis_preserves_mutable_closures_and_primitive_aliases() {
+    for source in [
+        "print((function() local value=65 local read=function() return value end value=66 local out=buffer.create(1) buffer.writeu8(out,0,read()) return buffer.tostring(out) end)())\n",
+        "local api=buffer api.readu8=function() return 90 end print((function() local out=buffer.fromstring('a') local n=buffer.readu8(out,0) buffer.writeu8(out,0,n) return buffer.tostring(out) end)())\n",
+        "print((function() local out=buffer.create(1) buffer.fill(out,0,65,2) return buffer.tostring(out) end)())\n",
+        "print((function() local out=buffer.create(1) buffer.writeu8(out,0,65) return buffer.tostring(out), 'extra' end)())\n",
+    ] {
+        let (out,counts)=static_clean(source);
+        assert_eq!(counts["strings"],0,"{source}\n{out}");
+    }
+}
+
+#[test]
+fn constant_string_builders_keep_native_call_errors_and_loop_scope() {
+    for expression in [
+        "(function() local b=buffer.create(1,2) return buffer.tostring(b) end)()",
+        "(function() local b=buffer.create(1) buffer.writeu8(b,0,65,99) return buffer.tostring(b) end)()",
+    ] {
+        let source=format!("local ok,value=pcall(function() return {expression} end) print(ok,value)\n");
+        let (out,_)=static_clean(&source);
+        assert_eq!(run(&out),run(&source),"{out}");
+    }
+    let source="local result=(function() local b=buffer.create(1) local counter=0 local value=65 while counter<2 do local read=function() return value end value=66 buffer.writeu8(b,0,read()) counter=counter+1 end return buffer.tostring(b) end)() print(result)\n";
+    let (out,_)=static_clean(source);
+    assert_eq!(run(&out),b"B\n");
+    assert_eq!(run(&out),run(source));
+}
+
+#[test]
+fn constant_builders_adjust_nonfinal_varargs() {
+    let source = "local decoded=(function() local b=buffer.create(1) local ignored=(function(...) buffer.writeu8(b,...,65) end)(0,66) return buffer.tostring(b) end)() print(string.byte(decoded))\n";
+    assert_eq!(run(source), b"65\n");
+    let (out, _) = static_clean(source);
+    assert_eq!(run(&out), b"65\n", "{out}");
+}
+
+#[test]
+fn constant_builders_keep_nested_varargs_separate() {
+    let source = "local ok=pcall(function() return (function() local b=buffer.create(1) local ignored=(function(...) local ignored=(function(...) buffer.writeu8(b,...) end)(0) end)(42,66) return buffer.tostring(b) end)() end) print(ok)\n";
+    assert_eq!(run(source), b"false\n");
+    let (out, _) = static_clean(source);
+    assert_eq!(run(&out), b"false\n", "{out}");
+}
+
+#[test]
+fn constant_builders_keep_external_factory_state() {
+    for (prior, expected) in [("", b"2\n".as_slice()), ("nextByte()\n", b"3\n".as_slice())] {
+        let source = format!("local nextByte=(function() local b=buffer.create(1) return function() buffer.writeu8(b,0,buffer.readu8(b,0)+1) return buffer.tostring(b) end end)()\n{prior}local decoded=(function() local ignored=buffer.create(1) nextByte() return nextByte() end)() print(string.byte(decoded))\n");
+        assert_eq!(run(&source), expected);
+        let (out, _) = static_clean(&source);
+        assert_eq!(run(&out), expected, "{out}");
+    }
+}
+
+#[test]
+fn constant_builders_keep_invalid_large_shift_errors() {
+    for shift in ["lshift", "rshift"] {
+        let source = format!("local ok=pcall(function() return (function() local b=buffer.create(1) buffer.writeu8(b,0,bit32.{shift}(nil,32)) return buffer.tostring(b) end)() end) print(ok)\n");
+        assert_eq!(run(&source), b"false\n");
+        let (out, _) = static_clean(&source);
+        assert_eq!(run(&out), b"false\n", "{out}");
+    }
+}
+
+#[test]
+fn constant_builders_handle_many_private_allocations() {
+    let source = "do local value=(function() local b=buffer.create(1) buffer.writeu8(b,0,65) return buffer.tostring(b) end)() end\n".repeat(1024);
+    let (out, stats) = source_cleanup::clean_helpers_source(&source, false).unwrap();
+    assert_eq!(stats["strings"], 1024);
+    assert_eq!(out.matches("\"A\"").count(), 1024);
+    compiled(&out);
+}
+
+#[test]
 fn mutable_escaped_conflicting_and_nonmatching_decoders_stay() {
     for extra in [
         "readByte = function() return 0 end\n",
