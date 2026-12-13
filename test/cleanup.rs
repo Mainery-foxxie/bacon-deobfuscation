@@ -201,7 +201,8 @@ fn decoded_strings_remain_valid_method_receivers() {
 #[test]
 fn captured_decoder_closures_fold_literal_calls_and_keep_dynamic_uses() {
     let decoder = include_str!("fixtures/cleanup_closure_decoder.lua");
-    let source = format!("{decoder}print(decode('\\001\\001',73,1):lower(),decode('\\001\\001',73,1))\n");
+    let source =
+        format!("{decoder}print(decode('\\001\\001',73,1):lower(),decode('\\001\\001',73,1))\n");
     let (out, stats) = static_clean(&source);
     assert_eq!(stats["strings"], 2, "{out}");
     assert_eq!(run(&out), b"hi\tHI\n");
@@ -226,8 +227,10 @@ fn captured_decoder_closures_fold_literal_calls_and_keep_dynamic_uses() {
 
 #[test]
 fn decoder_pruning_retains_effects_in_neighboring_guards() {
-    let decoder = include_str!("fixtures/cleanup_closure_decoder.lua")
-        .replace("local buffers = buffer", "local buffers = buffer\nif buffers then print('observed') end");
+    let decoder = include_str!("fixtures/cleanup_closure_decoder.lua").replace(
+        "local buffers = buffer",
+        "local buffers = buffer\nif buffers then print('observed') end",
+    );
     let source = format!("{decoder}print(decode('\\001\\001',73,1))\n");
     let (out, _) = static_clean(&source);
     assert_eq!(run(&out), b"observed\nHI\n");
@@ -299,50 +302,55 @@ fn private_string_cleanup_retains_unknown_effects_captures_and_cycles() {
 #[test]
 fn string_builders_specialize_finite_seeds_without_replacing_clock_values() {
     let source="local seed=(os.clock()<0 and 1 or 3)\nlocal code=bit32.bxor(seed,2)\nlocal result=(function() local state=code while state do if state==1 then return buffer.tostring(buffer.fromstring('ready')) elseif state==3 then return buffer.tostring(buffer.fromstring('other')) end end end)()\nprint(result)\n";
-    let (out,counts)=static_clean(source);
-    assert!(counts["strings"].as_u64().unwrap_or(0)>0,"{out}");
-    assert!(out.contains("os.clock()<0"),"{out}");
-    assert_eq!(run(&out),b"ready\n");
-    for seed in [1,3] {
-        let source=source.replace("(os.clock()<0 and 1 or 3)",&seed.to_string());
-        let output=out.replace("(os.clock()<0 and 1 or 3)",&seed.to_string());
-        assert_eq!(run(&output),run(&source),"seed={seed}\n{output}");
+    let (out, counts) = static_clean(source);
+    assert!(counts["strings"].as_u64().unwrap_or(0) > 0, "{out}");
+    assert!(out.contains("os.clock()<0"), "{out}");
+    assert_eq!(run(&out), b"ready\n");
+    for seed in [1, 3] {
+        let source = source.replace("(os.clock()<0 and 1 or 3)", &seed.to_string());
+        let output = out.replace("(os.clock()<0 and 1 or 3)", &seed.to_string());
+        assert_eq!(run(&output), run(&source), "seed={seed}\n{output}");
     }
 }
 
 #[test]
 fn finite_seed_string_paths_preserve_nontermination() {
     let source="local seed=os.clock()<0 and 1 or 3\nlocal result=(function() local state=seed while state do local n=bit32.bxor(state,2) if n==1 then return buffer.tostring(buffer.fromstring('ready')) elseif n==3 then state=1 end end end)()\nprint(result)\n";
-    let (out,counts)=static_clean(source);
-    assert!(counts["strings"].as_u64().unwrap_or(0)>0,"{out}");
-    assert!(out.contains("while state"),"the unresolved branch must remain: {out}");
-    assert_eq!(run(&out),b"ready\n");
-    for code in [source,out.as_str()] {
-        let code=code.replace("os.clock()<0 and 1 or 3","1");
-        assert!(sandbox::run_luau(code.as_bytes(),Duration::from_secs(1),64,1).is_err());
+    let (out, counts) = static_clean(source);
+    assert!(counts["strings"].as_u64().unwrap_or(0) > 0, "{out}");
+    assert!(
+        out.contains("while state"),
+        "the unresolved branch must remain: {out}"
+    );
+    assert_eq!(run(&out), b"ready\n");
+    for code in [source, out.as_str()] {
+        let code = code.replace("os.clock()<0 and 1 or 3", "1");
+        assert!(sandbox::run_luau(code.as_bytes(), Duration::from_secs(1), 64, 1).is_err());
     }
 }
 
 #[test]
 fn arithmetic_dispatch_cleanup_preserves_key_validation_and_request_order() {
     let source="local function validate(key)\n local ok,response\n local state=2\n while state do\n  local copy=state\n  local selector=bit32.bor(copy,5)-bit32.band(copy,5)\n  if selector==7 then\n   if not key or key=='' then return false end\n   local before=state\n   state=bit32.bxor(before,1)\n  elseif selector==6 then\n   ok,response=pcall(function() print('request',key) return 'true' end)\n   local before=state\n   state=bit32.bxor(before,2)\n  elseif selector==4 then\n   return ok and response=='true'\n  end\n end\nend\nprint(validate(''),validate('key'))\n";
-    let (out,counts)=static_clean(source);
-    assert_eq!(counts["states"],1,"{out}");
-    assert!(!out.contains("while state"),"{out}");
-    assert_eq!(run(&out),b"request\tkey\nfalse\ttrue\n");
-    assert_eq!(run(&out),run(source));
-    let split = source.replace("local selector=bit32.bor(copy,5)-bit32.band(copy,5)",
-        "local joined=bit32.bor(copy,5)\n  local selector=joined-bit32.band(copy,5)");
+    let (out, counts) = static_clean(source);
+    assert_eq!(counts["states"], 1, "{out}");
+    assert!(!out.contains("while state"), "{out}");
+    assert_eq!(run(&out), b"request\tkey\nfalse\ttrue\n");
+    assert_eq!(run(&out), run(source));
+    let split = source.replace(
+        "local selector=bit32.bor(copy,5)-bit32.band(copy,5)",
+        "local joined=bit32.bor(copy,5)\n  local selector=joined-bit32.band(copy,5)",
+    );
     let (out, _) = static_clean(&split);
     assert!(!out.contains("while state"), "{out}");
     assert_eq!(run(&out), run(&split));
     let decoy=split.replace("elseif selector==4 then", "elseif selector==99 then\n   local ignored=state\n   state=bit32.bxor(ignored,8)\n   state=nil\n  elseif selector==4 then");
-    let (out, stats)=static_clean(&decoy);
-    assert_eq!(stats["states"],1,"{out}");
-    assert_eq!(run(&out),b"request\tkey\nfalse\ttrue\n");
-    for replacement in ["state=nextState()","state=2","state=false"] {
-        let changed=source.replace("state=bit32.bxor(before,1)",replacement);
-        assert_eq!(static_clean(&changed).1["states"],0,"{replacement}");
+    let (out, stats) = static_clean(&decoy);
+    assert_eq!(stats["states"], 1, "{out}");
+    assert_eq!(run(&out), b"request\tkey\nfalse\ttrue\n");
+    for replacement in ["state=nextState()", "state=2", "state=false"] {
+        let changed = source.replace("state=bit32.bxor(before,1)", replacement);
+        assert_eq!(static_clean(&changed).1["states"], 0, "{replacement}");
     }
 }
 
@@ -378,9 +386,9 @@ fn constant_string_builders_keep_native_call_errors_and_loop_scope() {
         assert_eq!(run(&out),run(&source),"{out}");
     }
     let source="local result=(function() local b=buffer.create(1) local counter=0 local value=65 while counter<2 do local read=function() return value end value=66 buffer.writeu8(b,0,read()) counter=counter+1 end return buffer.tostring(b) end)() print(result)\n";
-    let (out,_)=static_clean(source);
-    assert_eq!(run(&out),b"B\n");
-    assert_eq!(run(&out),run(source));
+    let (out, _) = static_clean(source);
+    assert_eq!(run(&out), b"B\n");
+    assert_eq!(run(&out), run(source));
 }
 
 #[test]
@@ -433,7 +441,7 @@ fn mutable_escaped_conflicting_and_nonmatching_decoders_stay() {
     for extra in [
         "readByte = function() return 0 end\n",
         "cache[1] = 'external'\n",
-        "local escaped = decode\n",
+        "local escaped = decode\nconsume(escaped)\n",
         "print(cache)\n",
         "local input=buffer.fromstring('x')\nlocal unused=decode(input,73,2)\n",
     ] {
@@ -441,6 +449,14 @@ fn mutable_escaped_conflicting_and_nonmatching_decoders_stay() {
         assert_eq!(stats["strings"], 0, "{extra}");
         assert!(out.contains("function decode("));
     }
+    let source = format!(
+        "{SHARED}local unused = decode\nprint({})\n",
+        call(b"Frame", 1)
+    );
+    let (out, stats) = static_clean(&source);
+    assert_eq!(stats["strings"], 1);
+    assert_eq!(run(&source), run(&out));
+    assert_eq!(run(&out), b"Frame\n");
     let (out, stats) = static_clean(&format!(
         "{SHARED}return {}, {}\n",
         call(b"first", 1),
@@ -589,6 +605,159 @@ fn static_literals_preserve_precedence_integrity_checks_and_multiline_bytes() {
     let (out, stats) = static_clean(&src);
     assert_eq!(src, out);
     assert_eq!(stats["checks"], 0);
+}
+
+#[test]
+fn immutable_local_copies_share_identity_captures_and_multiple_returns() {
+    let source = r#"local original = {label = "é 🎁"}
+local function send(...) return select('#', ...), ... end
+do
+    local copy = original
+    local chained = copy
+    local forward = send
+    local unused = original
+    local function read(...)
+        chained.count = (chained.count or 0) + 1
+        return forward(chained == original, chained.label, ...)
+    end
+    print(read('first', nil, 'last'))
+    print(read(nil), original.count)
+end
+"#;
+    for input in [source.to_owned(), source.replace('\n', "\r\n")] {
+        for (out, stats) in [static_clean(&input), dynamic_clean(&input)] {
+            for name in ["copy", "chained", "forward", "unused"] {
+                assert!(!out.contains(&format!("local {name} =")), "{out}");
+            }
+            assert!(out.contains("return send(original == original, original.label, ...)"));
+            assert!(stats["statements"].as_u64().unwrap_or(0) >= 4);
+            assert_eq!(run(&input), run(&out));
+            assert_eq!(static_clean(&out).0, out);
+        }
+    }
+}
+
+#[test]
+fn local_copies_keep_mutation_shadowing_types_reflection_and_loop_snapshots() {
+    for source in [
+        "local original=1\nlocal copy=original\noriginal=2\nprint(copy,original)\n",
+        "local original=1\nlocal copy=original\ncopy+=2\nprint(copy,original)\n",
+        "local original=1\nlocal copy=original\nlocal function change() original+=1 end\nchange()\nprint(copy,original)\n",
+        "local original=1\nlocal copy=original\ndo local original=2; print(copy,original) end\n",
+        "local original=1\nlocal copy=original\nlocal function read(original) return copy,original end\nprint(read(2))\n",
+        "local original=1\nlocal copy:number=original\nprint(copy)\n",
+        "local original=require(module)\nlocal copy=original\ntype Result=copy.Result\nreturn copy\n",
+        "local original=1\nlocal copy=original\nprint(debug.info(1,'n'),copy)\n",
+        "local callbacks={}\nfor counter=1,3 do local copy=counter; callbacks[counter]=function() return copy end end\nfor _,read in callbacks do print(read()) end\n",
+        "local callbacks={}\nfor key,number in {2,4,6} do local copy=number; callbacks[key]=function() return copy end end\nfor _,read in callbacks do print(read()) end\n",
+    ] {
+        let (out, _) = static_clean(source);
+        assert_eq!(out, source, "unsafe local copy changed");
+    }
+}
+
+#[test]
+fn empty_standalone_blocks_keep_comments_control_flow_and_call_separators() {
+    let source = "print('before')\ndo end\n(function() print('after') end)()\nif false then do end else print('else') end\nwhile false do end\ndo -- evidence\nend\n";
+    for (out, _) in [static_clean(source), dynamic_clean(source)] {
+        assert!(
+            !out.contains("\ndo end") && !out.contains("then do end"),
+            "{out}"
+        );
+        assert!(out.contains("while false do end"));
+        assert!(out.contains("do -- evidence\nend"));
+        assert_eq!(run(source), run(&out));
+    }
+}
+
+#[test]
+fn readability_review_statement_removal_preserves_valid_separators() {
+    for source in [
+        "do end\n(function() print('after') end)()\n",
+        "print('before');\ndo end\n(function() print('after') end)()\n",
+        "print('before')\ndo end\ndo end\n(function() print('after') end)()\n",
+        "local original='kept'\nlocal function work()\n local copy=original;\n (function() print(copy) end)()\nend\nwork()\n",
+        "print('before')\nlocal original='kept'\nlocal copy=original;\n(function() print(copy) end)()\n",
+    ] {
+        for (out, _) in [static_clean(source), dynamic_clean(source)] {
+            assert_eq!(run(source), run(&out), "{out}");
+        }
+    }
+}
+
+#[test]
+fn readability_review_table_indexer_types_keep_their_bindings() {
+    let source = "local original='text'\nlocal copy=original\nlocal result: {[typeof(copy)]: boolean}={}\nreturn result,copy\n";
+    let (out, _) = static_clean(source);
+    assert!(out.contains("typeof(original)"), "{out}");
+    assert!(!out.contains("local copy="), "{out}");
+    let source = "local original=require(module)\nlocal copy=original\nlocal result: {[string]: copy.Result}={}\nreturn copy,result\n";
+    assert_eq!(static_clean(source).0, source);
+    let source = "local value=make('Frame',{Name='Key Panel'})\nlocal result: {[typeof(value)]: boolean}={}\nreturn value,result\n";
+    let (out, _) = source_cleanup::rename_locals_source(source).unwrap();
+    assert!(out.contains("typeof(keyPanel)"), "{out}");
+    assert!(out.contains("local keyPanel="), "{out}");
+    let source = "local value=make('Frame',{Name='Key Panel'})\nlocal result: {[string]: value.Result}={}\nreturn value,result\n";
+    assert_eq!(
+        source_cleanup::rename_locals_source(source).unwrap().0,
+        source
+    );
+}
+
+#[test]
+fn readability_review_local_reflection_keeps_distinct_capture_bindings() {
+    for source in [
+        "return function(debug,original)\n local copy=original\n local function read() return original,copy end\n return debug.getupvalue(read,2)\nend\n",
+        "return function(inspector,original)\n local copy=original\n local function read() return original,copy end\n return inspector.getupvalues(read)\nend\n",
+        "return function(inspector,original)\n local copy=original\n local function read() return original,copy end\n return inspector['setupvalue'](read,2,'other')\nend\n",
+    ] {
+        assert_eq!(static_clean(source).0, source);
+        assert_eq!(dynamic_clean(source).0, source);
+    }
+}
+
+#[test]
+fn readability_review_copy_comments_and_nested_empty_blocks_are_preserved() {
+    let source = "local original='kept'\nlocal copy -- evidence explaining this binding\n = original\nprint(copy)\n";
+    for (out, _) in [static_clean(source), dynamic_clean(source)] {
+        assert!(out.contains("-- evidence explaining this binding"), "{out}");
+        assert_eq!(run(source), run(&out));
+    }
+    let source = format!(
+        "{}{}local value=player.Character\nreturn value\n",
+        "do\n".repeat(13),
+        "end\n".repeat(13)
+    );
+    let (out, _) = static_clean(&source);
+    assert!(!out.contains("do\n"), "{out}");
+    assert!(out.contains("local character="), "{out}");
+    assert_eq!(static_clean(&out).0, out);
+    let source = "do\n do -- evidence\n end\nend\n";
+    assert_eq!(static_clean(source).0, source);
+}
+
+#[test]
+fn construction_property_names_use_existing_binding_and_collision_rules() {
+    let source = "local function make(class,properties,parent) properties.ClassName=class; properties.Parent=parent; return properties end\nlocal keyPanel='reserved'\nlocal value=make('Frame',{Name='Key Panel'})\nlocal value2=make('Frame',{Name='Key Panel'},value)\nlocal function read(value) return value,value2.Name end\nlocal result,name=read(value)\nprint(keyPanel,value.Name,result==value,name,value2.Parent==value)\n";
+    let (out, names) = source_cleanup::rename_locals_source(source).unwrap();
+    compiled(&out);
+    assert!(out.contains("local keyPanel2=make("), "{out}");
+    assert!(out.contains("local keyPanel3=make("), "{out}");
+    assert!(out.contains("return value,keyPanel3.Name"), "{out}");
+    assert_eq!(names, 2);
+    assert_eq!(run(source), run(&out));
+    for source in [
+        "local value=make('Frame',{Name=dynamic})\nreturn value\n",
+        "local value=make('Frame',{Name='First'})\nvalue.Name='Second'\nreturn value\n",
+        "local value=make('Frame',{Name='First',[property]='Second'})\nreturn value\n",
+        "local value=make('Frame',{Name='First',Name=dynamic})\nreturn value\n",
+        "local value=make('Frame',{Name='First'})\ntype Result=value.Result\nreturn value\n",
+    ] {
+        assert_eq!(
+            source_cleanup::rename_locals_source(source).unwrap().0,
+            source
+        );
+    }
 }
 
 #[test]

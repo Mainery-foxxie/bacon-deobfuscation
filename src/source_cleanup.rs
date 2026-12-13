@@ -35,29 +35,21 @@ pub(crate) fn walk(n: &Value) -> Vec<(&Value, Option<&Value>)> {
     let mut out = Vec::new();
     let mut stack = vec![(n, None)];
     while let Some((node, parent)) = stack.pop() {
-        out.push((node, parent));
-        let mut children = Vec::new();
-        if let Some(obj) = node.as_object() {
-            for v in obj.values() {
-                if v.get("type").is_some() {
-                    children.push(v);
-                } else if let Some(items) = v.as_array() {
-                    for x in items {
-                        if x.get("type").is_some() {
-                            children.push(x);
-                        } else if let Some(item) = x.as_object() {
-                            for vv in item.values() {
-                                if vv.get("type").is_some() {
-                                    children.push(vv);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for c in children.into_iter().rev() {
-            stack.push((c, Some(node)));
+        let parent = if node.get("type").is_some() {
+            out.push((node, parent));
+            Some(node)
+        } else {
+            parent
+        };
+        match node {
+            Value::Object(obj) => stack.extend(
+                obj.values()
+                    .rev()
+                    .filter(|value| value.is_object() || value.is_array())
+                    .map(|value| (value, parent)),
+            ),
+            Value::Array(items) => stack.extend(items.iter().rev().map(|value| (value, parent))),
+            _ => {}
         }
     }
     out
@@ -280,17 +272,17 @@ impl<'a> Bindings<'a> {
 fn primitive(p: &[String]) -> bool {
     p.len() == 1 && ["buffer", "bit32"].contains(&p[0].as_str())
         || p.len() == 2
-        && (p[0] == "bit32" && p[1] == "bxor"
-            || p[0] == "buffer"
-                && [
-                    "len",
-                    "create",
-                    "readu8",
-                    "writeu8",
-                    "tostring",
-                    "fromstring",
-                ]
-                .contains(&p[1].as_str()))
+            && (p[0] == "bit32" && p[1] == "bxor"
+                || p[0] == "buffer"
+                    && [
+                        "len",
+                        "create",
+                        "readu8",
+                        "writeu8",
+                        "tostring",
+                        "fromstring",
+                    ]
+                    .contains(&p[1].as_str()))
 }
 pub(crate) fn integer(n: &Value) -> Option<i64> {
     let n = unparen(n);
@@ -1109,6 +1101,159 @@ fn merged_declarations(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
     }
     Ok(edits)
 }
+fn removed_statements(
+    b: &Bindings<'_>,
+    src: &Src<'_>,
+    removed: &HashSet<usize>,
+) -> Result<Vec<Edit>> {
+    let mut edits: Vec<Edit> = vec![];
+    for (block, _) in &b.nodes {
+        if kind(block) != "AstStatBlock" {
+            continue;
+        }
+        let mut previous = None;
+        let mut last_removed = None;
+        for statement in arr(block, "body") {
+            if removed.contains(&id(statement)) {
+                let (a, z) = src.span(statement)?;
+                edits.push((a, z, String::new()));
+                last_removed = Some(edits.len() - 1);
+            } else {
+                if let (Some(previous), Some(index)) = (previous, last_removed) {
+                    // A leading parenthesis must not extend the preceding surviving call.
+                    if src.slice(statement)?.starts_with('(')
+                        && !src.slice(previous)?.trim_end().ends_with(';')
+                    {
+                        edits[index].2 = ";".to_owned();
+                    }
+                }
+                previous = Some(statement);
+                last_removed = None;
+            }
+        }
+    }
+    Ok(outer(edits))
+}
+fn local_copy_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
+    let mut names: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut excluded = b.writes.clone();
+    for (n, _) in &b.nodes {
+        let name = match kind(n) {
+            "AstExprGlobal" => text(n, "global"),
+            "AstLocal" => text(n, "name"),
+            "AstExprIndexName" => text(n, "index"),
+            "AstExprIndexExpr" if kind(unparen(&n["index"])) == "AstExprConstantString" => {
+                text(unparen(&n["index"]), "value")
+            }
+            _ => "",
+        };
+        if [
+            "debug",
+            "getfenv",
+            "setfenv",
+            "getgenv",
+            "_G",
+            "getupvalue",
+            "getupvalues",
+            "setupvalue",
+            "getstack",
+            "setstack",
+        ]
+        .contains(&name)
+        {
+            return Ok(vec![]);
+        }
+        match kind(n) {
+            "AstLocal" => {
+                names.entry(text(n, "name")).or_default().insert(lkey(n));
+            }
+            "AstStatFor" => {
+                excluded.insert(lkey(&n["var"]));
+            }
+            "AstStatForIn" => excluded.extend(arr(n, "vars").iter().map(lkey)),
+            "AstTypeReference" if !n["prefixLocal"].is_null() => {
+                excluded.insert(lkey(&n["prefixLocal"]));
+            }
+            _ => {}
+        }
+    }
+    let mut copies = HashMap::new();
+    for (n, _) in &b.nodes {
+        if kind(n) != "AstStatLocal" || arr(n, "vars").len() != 1 || arr(n, "values").len() != 1 {
+            continue;
+        }
+        let variable = &n["vars"][0];
+        let value = unparen(&n["values"][0]);
+        let key = lkey(variable);
+        if kind(value) != "AstExprLocal"
+            || !variable["luauType"].is_null()
+            || variable["isConst"] == true
+            || excluded.contains(&key)
+            || excluded.contains(&lkey(&value["local"]))
+            || src.slice(n)?.contains("--")
+        {
+            continue;
+        }
+        // shortcut: duplicate target names retain copies; add destination scope resolution if needed.
+        if names
+            .get(text(&value["local"], "name"))
+            .is_some_and(|keys| keys.len() == 1)
+        {
+            copies.insert(key, (*n, &value["local"]));
+        }
+    }
+    let mut resolved: HashMap<String, &Value> = HashMap::new();
+    for key in copies.keys() {
+        if resolved.contains_key(key) {
+            continue;
+        }
+        let mut current = key.clone();
+        let mut chain = vec![];
+        let mut seen = HashSet::new();
+        let target = loop {
+            if let Some(target) = resolved.get(&current) {
+                break *target;
+            }
+            if !seen.insert(current.clone()) {
+                return Ok(vec![]);
+            }
+            chain.push(current.clone());
+            let value = copies[&current].1;
+            current = lkey(value);
+            if !copies.contains_key(&current) {
+                break value;
+            }
+        };
+        for key in chain {
+            resolved.insert(key, target);
+        }
+    }
+    let removed = copies
+        .values()
+        .map(|(declaration, _)| id(declaration))
+        .collect();
+    let mut edits = removed_statements(b, src, &removed)?;
+    for (key, target) in resolved {
+        for reference in b.refs.get(&key).into_iter().flatten() {
+            let (a, z) = src.span(reference)?;
+            edits.push((a, z, text(target, "name").to_owned()));
+        }
+    }
+    Ok(outer(edits))
+}
+fn empty_block_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
+    let mut removed = HashSet::new();
+    for (n, parent) in b.nodes.iter().rev() {
+        if kind(n) == "AstStatBlock"
+            && parent.is_some_and(|p| kind(p) == "AstStatBlock")
+            && arr(n, "body").iter().all(|s| removed.contains(&id(s)))
+            && !src.slice(n)?.contains("--")
+        {
+            removed.insert(id(n));
+        }
+    }
+    removed_statements(b, src, &removed)
+}
 pub(crate) fn cleanup_helpers(source: &str, root: &Value) -> Result<(String, Value)> {
     let src = Src::new(source);
     let (edits, counts) = constant_strings::edits(root, &src)?;
@@ -1123,6 +1268,17 @@ pub(crate) fn cleanup_helpers(source: &str, root: &Value) -> Result<(String, Val
             counts["statements"].as_u64().unwrap_or(0)
                 + edits.iter().filter(|e| e.2.is_empty()).count() as u64
         );
+    }
+    if edits.is_empty() {
+        edits = local_copy_edits(&b, &src)?;
+        counts["statements"] = json!(edits
+            .iter()
+            .filter(|e| e.2.is_empty() || e.2 == ";")
+            .count());
+    }
+    if edits.is_empty() {
+        edits = empty_block_edits(&b, &src)?;
+        counts["statements"] = json!(edits.len());
     }
     Ok((apply(source, edits)?, counts))
 }
@@ -1631,6 +1787,38 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
                     );
                 }
             }
+            "AstStatLocal" if arr(n, "vars").len() == 1 && arr(n, "values").len() == 1 => {
+                let value = unparen(&n["values"][0]);
+                let args = arr(value, "args");
+                if kind(value) == "AstExprCall"
+                    && args.len() >= 2
+                    && kind(unparen(&args[0])) == "AstExprConstantString"
+                    && kind(unparen(&args[1])) == "AstExprTable"
+                {
+                    let key = lkey(&n["vars"][0]);
+                    for item in arr(unparen(&args[1]), "items") {
+                        if item["key"].is_null() {
+                            continue;
+                        }
+                        let field = unparen(&item["key"]);
+                        let value = unparen(&item["value"]);
+                        for name in ["Name", "Text"] {
+                            if kind(field) != "AstExprConstantString"
+                                || text(field, "value") == name
+                            {
+                                labels
+                                    .entry((key.clone(), name.to_owned()))
+                                    .or_default()
+                                    .insert(
+                                        (kind(field) == "AstExprConstantString"
+                                            && kind(value) == "AstExprConstantString")
+                                            .then(|| text(value, "value").to_owned()),
+                                    );
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         for (index, target) in targets(n).iter().enumerate() {
@@ -1854,6 +2042,20 @@ pub fn clean_helpers_source(source: &str, infer_names: bool) -> Result<(String, 
         let edits = literal_number_edits(&b, &src)?;
         if !edits.is_empty() {
             counts["numbers"] = json!(counts["numbers"].as_u64().unwrap() + edits.len() as u64);
+            raw = apply(&raw, edits)?;
+            continue;
+        }
+        let mut edits = local_copy_edits(&b, &src)?;
+        let mut removed = edits
+            .iter()
+            .filter(|e| e.2.is_empty() || e.2 == ";")
+            .count();
+        if edits.is_empty() {
+            edits = empty_block_edits(&b, &src)?;
+            removed = edits.len();
+        }
+        if !edits.is_empty() {
+            counts["statements"] = json!(counts["statements"].as_u64().unwrap() + removed as u64);
             raw = apply(&raw, edits)?;
             continue;
         }
@@ -2584,6 +2786,39 @@ pub fn strip_protection_source(source: &str, verified: bool) -> Result<(String, 
 #[cfg(test)]
 mod reference_helper_tests {
     use super::*;
+    #[test]
+    fn readability_review_large_statement_batches_and_alias_chains() {
+        let source = "do end\n".repeat(20_000);
+        let root = parse_ast(source.as_bytes()).unwrap();
+        let bindings = Bindings::new(&root);
+        let started = std::time::Instant::now();
+        let edits = empty_block_edits(&bindings, &Src::new(&source)).unwrap();
+        let out = apply(&source, edits).unwrap();
+        assert!(out.trim().is_empty());
+        println!("empty block batch: {:?}", started.elapsed());
+        let mut source = String::from("local original={}\n");
+        for index in 0..10_000 {
+            let prior = if index == 0 {
+                "original".to_owned()
+            } else {
+                format!("copy{}", index - 1)
+            };
+            source.push_str(&format!("local copy{index}={prior}\n"));
+        }
+        source.push_str("return copy9999\n");
+        let root = parse_ast(source.as_bytes()).unwrap();
+        let bindings = Bindings::new(&root);
+        let started = std::time::Instant::now();
+        let edits = local_copy_edits(&bindings, &Src::new(&source)).unwrap();
+        let out = apply(&source, edits).unwrap();
+        assert!(!out.contains("copy"));
+        assert!(out.contains("return original"));
+        println!("local alias chain: {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "alias resolution exceeded the synthetic stress budget"
+        );
+    }
     #[test]
     fn dead_helper_graph_retains_live_values_effects_and_unread_application_constants() {
         let source="local constant=17\nlocal privateValue=18\nlocal function dead() return privateValue end\nlocal effect=applicationEvent()\nlocal untouched=19\nreturn constant\n";
