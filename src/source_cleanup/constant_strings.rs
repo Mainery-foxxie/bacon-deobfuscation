@@ -269,17 +269,7 @@ fn closure_decoders(root: &Value, src: &Src<'_>) -> Result<(Vec<Edit>, usize)> {
             }
         }
     }
-    for (a, z, replacement) in &mut edits {
-        if !replacement.is_empty() {
-            continue;
-        }
-        let line_start = src.text[..*a].rfind('\n').map_or(0, |n| n + 1);
-        let line_end = src.text[*z..].find('\n').map_or(src.text.len(), |n| *z + n);
-        if src.text[line_start..*a].trim().is_empty() && src.text[*z..line_end].trim().is_empty() {
-            *a = line_start;
-            *z = (line_end + 1).min(src.text.len());
-        }
-    }
+    expand_line_deletions(src, &mut edits);
     Ok((outer(edits), strings))
 }
 

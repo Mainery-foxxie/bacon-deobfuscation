@@ -34,9 +34,10 @@ A field such as `{ width = argument2 }` can give the parameter the name `width`.
 Default cleanup decodes recognized private string helpers, including closures
 capturing primitive aliases and constant builders using arithmetic dispatchers.
 Clock-dependent builders keep their runtime choice and any unresolved fallback.
-Cleanup also removes immutable local copies when scope is unambiguous and names
-constructed objects from literal `Name` properties. Mutable captures, loop
-snapshots, and ambiguous or typed aliases are retained.
+Cleanup removes immutable local copies even when unrelated functions reuse
+the same name. It keeps copies when a later declaration could shadow the original,
+as well as mutable captures, loop snapshots and typed aliases. Literal `Name`
+properties help name constructed objects.
 The bytecode report describes the raw decompile; the cleaned attachment receives
 its own syntax check. Use `--no-clean` to keep the raw output.
 

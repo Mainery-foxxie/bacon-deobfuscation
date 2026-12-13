@@ -1101,6 +1101,23 @@ fn merged_declarations(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
     }
     Ok(edits)
 }
+fn expand_line_deletions(src: &Src<'_>, edits: &mut [Edit]) {
+    for (a, z, replacement) in edits {
+        if !replacement.is_empty() {
+            continue;
+        }
+        let start = src.starts[src.starts.partition_point(|&pos| pos <= *a) - 1];
+        let end = src
+            .starts
+            .get(src.starts.partition_point(|&pos| pos <= *z))
+            .copied()
+            .unwrap_or(src.text.len());
+        if src.text[start..*a].trim().is_empty() && src.text[*z..end].trim().is_empty() {
+            *a = start;
+            *z = end;
+        }
+    }
+}
 fn removed_statements(
     b: &Bindings<'_>,
     src: &Src<'_>,
@@ -1132,10 +1149,11 @@ fn removed_statements(
             }
         }
     }
+    expand_line_deletions(src, &mut edits);
     Ok(outer(edits))
 }
 fn local_copy_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
-    let mut names: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut declarations: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     let mut excluded = b.writes.clone();
     for (n, _) in &b.nodes {
         let name = match kind(n) {
@@ -1165,7 +1183,7 @@ fn local_copy_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
         }
         match kind(n) {
             "AstLocal" => {
-                names.entry(text(n, "name")).or_default().insert(lkey(n));
+                declarations.entry(name).or_default().insert(src.span(n)?.0);
             }
             "AstStatFor" => {
                 excluded.insert(lkey(&n["var"]));
@@ -1178,7 +1196,7 @@ fn local_copy_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
         }
     }
     let mut copies = HashMap::new();
-    for (n, _) in &b.nodes {
+    for (n, parent) in &b.nodes {
         if kind(n) != "AstStatLocal" || arr(n, "vars").len() != 1 || arr(n, "values").len() != 1 {
             continue;
         }
@@ -1194,10 +1212,20 @@ fn local_copy_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
         {
             continue;
         }
-        // shortcut: duplicate target names retain copies; add destination scope resolution if needed.
-        if names
-            .get(text(&value["local"], "name"))
-            .is_some_and(|keys| keys.len() == 1)
+        let Some(block) = parent.filter(|p| kind(p) == "AstStatBlock") else {
+            continue;
+        };
+        // A repeat body's locals also remain visible in its until condition.
+        let scope = b.parents[&id(block)]
+            .filter(|p| kind(p) == "AstStatRepeat")
+            .unwrap_or(block);
+        let start = src.span(n)?.1;
+        let end = src.span(scope)?.1;
+        // A later declaration in this scope could change which local a rewritten read sees.
+        if start <= end
+            && declarations
+                .get(text(&value["local"], "name"))
+                .is_some_and(|positions| positions.range(start..end).next().is_none())
         {
             copies.insert(key, (*n, &value["local"]));
         }

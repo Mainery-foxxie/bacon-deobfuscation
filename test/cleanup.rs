@@ -638,6 +638,56 @@ end
 }
 
 #[test]
+fn local_copies_ignore_unrelated_names() {
+    let source = r#"local function left(original)
+    local copy = original
+    local copyAgain = copy
+    return function(...) return copyAgain, ... end
+end
+local function right(original) local copy = original; return copy end
+do local original = 'sibling'; local copy = original; print(copy) end
+local read = left('first')
+print(read('middle', nil, right('last')))
+"#;
+    for (out, stats) in [static_clean(source), dynamic_clean(source)] {
+        assert!(!out.contains("local copy"), "{out}");
+        assert_eq!(stats["statements"], 4);
+        assert_eq!(run(&out), run(source));
+        assert_eq!(static_clean(&out).0, out);
+    }
+}
+
+#[test]
+fn local_copies_remove_only_their_own_lines() {
+    let source = "local original = 'text'\n    local copy = original  \n\nlocal chained = copy -- keep this comment\nprint(chained)\n";
+    for input in [source.to_owned(), source.replace('\n', "\r\n")] {
+        let (out, _) = static_clean(&input);
+        assert_eq!(out.lines().count(), 4, "{out:?}");
+        assert!(out.lines().nth(1).unwrap().is_empty());
+        assert!(out.contains("-- keep this comment"));
+        assert_eq!(
+            out.matches("\r\n").count(),
+            if input.contains('\r') { 4 } else { 0 }
+        );
+        assert_eq!(run(&out), run(&input));
+    }
+}
+
+#[test]
+fn local_copies_preserve_shadowed_reads_through_chains_and_repeat_conditions() {
+    for source in [
+        "local original=1; local copy=original; local nextCopy=copy; local original=2; print(nextCopy,original)\n",
+        "local original=1; local copy=original; local function f(original) return copy,original end; print(f(2))\n",
+        "local self=1; local copy=self; local obj={}; function obj:read() return copy,self==obj end; print(obj:read())\n",
+        "local original=1; repeat local copy=original until (function(original) print(copy,original) return true end)(2)\n",
+    ] {
+        for (out, _) in [static_clean(source), dynamic_clean(source)] {
+            assert_eq!(run(&out), run(source), "{out}");
+        }
+    }
+}
+
+#[test]
 fn local_copies_keep_mutation_shadowing_types_reflection_and_loop_snapshots() {
     for source in [
         "local original=1\nlocal copy=original\noriginal=2\nprint(copy,original)\n",
