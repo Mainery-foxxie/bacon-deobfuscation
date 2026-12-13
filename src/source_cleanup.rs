@@ -1152,38 +1152,43 @@ fn removed_statements(
     expand_line_deletions(src, &mut edits);
     Ok(outer(edits))
 }
+fn reflection_reference(n: &Value) -> bool {
+    let name = match kind(n) {
+        "AstExprGlobal" => text(n, "global"),
+        "AstLocal" => text(n, "name"),
+        "AstExprIndexName" => text(n, "index"),
+        "AstExprIndexExpr" if kind(unparen(&n["index"])) == "AstExprConstantString" => {
+            text(unparen(&n["index"]), "value")
+        }
+        _ => return false,
+    };
+    matches!(
+        name,
+        "debug"
+            | "getfenv"
+            | "setfenv"
+            | "getgenv"
+            | "_G"
+            | "getupvalue"
+            | "getupvalues"
+            | "setupvalue"
+            | "getstack"
+            | "setstack"
+    )
+}
 fn local_copy_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<Vec<Edit>> {
     let mut declarations: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     let mut excluded = b.writes.clone();
     for (n, _) in &b.nodes {
-        let name = match kind(n) {
-            "AstExprGlobal" => text(n, "global"),
-            "AstLocal" => text(n, "name"),
-            "AstExprIndexName" => text(n, "index"),
-            "AstExprIndexExpr" if kind(unparen(&n["index"])) == "AstExprConstantString" => {
-                text(unparen(&n["index"]), "value")
-            }
-            _ => "",
-        };
-        if [
-            "debug",
-            "getfenv",
-            "setfenv",
-            "getgenv",
-            "_G",
-            "getupvalue",
-            "getupvalues",
-            "setupvalue",
-            "getstack",
-            "setstack",
-        ]
-        .contains(&name)
-        {
+        if reflection_reference(n) {
             return Ok(vec![]);
         }
         match kind(n) {
             "AstLocal" => {
-                declarations.entry(name).or_default().insert(src.span(n)?.0);
+                declarations
+                    .entry(text(n, "name"))
+                    .or_default()
+                    .insert(src.span(n)?.0);
             }
             "AstStatFor" => {
                 excluded.insert(lkey(&n["var"]));
@@ -1773,6 +1778,381 @@ fn initializer_hint(n: &Value, b: &Bindings<'_>) -> Option<String> {
         _ => None,
     }
 }
+fn ui_parent<'a>(node: &'a Value, b: &Bindings<'a>) -> Option<(&'a Value, &'a Value)> {
+    let mut child = node;
+    let mut parent = b.parents[&id(child)]?;
+    while matches!(kind(parent), "AstExprGroup" | "AstExprTypeAssertion") {
+        child = parent;
+        parent = b.parents[&id(child)]?;
+    }
+    Some((child, parent))
+}
+
+// Follow possible copies even when the copy has a type annotation or later changes.
+fn ui_member_writes<'a>(key: &str, b: &Bindings<'a>) -> Vec<&'a Value> {
+    let mut pending = vec![key.to_owned()];
+    let mut seen = HashSet::new();
+    let mut writes = vec![];
+    while let Some(key) = pending.pop() {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        for r in b.refs.get(&key).into_iter().flatten() {
+            let Some((child, parent)) = ui_parent(r, b) else {
+                continue;
+            };
+            if matches!(kind(parent), "AstStatLocal" | "AstStatAssign") {
+                if let Some(index) = arr(parent, "values")
+                    .iter()
+                    .position(|v| id(v) == id(child))
+                {
+                    if let Some(var) = arr(parent, "vars").get(index) {
+                        if kind(var) == "AstLocal" {
+                            pending.push(lkey(var));
+                        } else if let Some(alias) = local_key(var) {
+                            pending.push(alias);
+                        }
+                    }
+                }
+            } else if matches!(kind(parent), "AstExprIndexName" | "AstExprIndexExpr")
+                && id(&parent["expr"]) == id(child)
+                && ui_parent(parent, b).is_some_and(|(target, statement)| {
+                    targets(statement).iter().any(|t| id(t) == id(target))
+                })
+            {
+                writes.push(parent);
+            }
+        }
+    }
+    writes
+}
+
+fn ui_label_changed(key: &str, b: &Bindings<'_>) -> bool {
+    ui_member_writes(key, b)
+        .iter()
+        .any(|target| kind(target) != "AstExprIndexName" || text(target, "index") == "Name")
+}
+
+// Recognize the one permitted parameter write by its actual AST nodes. A second
+// assignment, including one in a nested closure, must still veto the hint.
+fn ui_options(function: &Value, b: &Bindings<'_>) -> Option<String> {
+    let args = arr(function, "args");
+    let param = args.last()?;
+    if args.len() < 2 || function["vararg"] == true || !param["luauType"].is_null() {
+        return None;
+    }
+    let key = lkey(param);
+    let defaulted = b.writes.contains(&key);
+    let mut default_refs = None;
+    if defaulted {
+        let first = arr(&function["body"], "body").first()?;
+        let ([lhs], [rhs]) = (arr(first, "vars"), arr(first, "values")) else {
+            return None;
+        };
+        if kind(first) != "AstStatAssign" || local_key(lhs)? != key {
+            return None;
+        }
+        let mut rhs = unparen(rhs);
+        if kind(rhs) == "AstExprCall"
+            && rhs["self"] != true
+            && arr(rhs, "args").len() == 1
+            && b.is_path(&rhs["func"], &["table", "clone"])
+        {
+            rhs = unparen(&rhs["args"][0]);
+        }
+        let fallback = unparen(&rhs["right"]);
+        if kind(rhs) != "AstExprBinary"
+            || text(rhs, "op") != "Or"
+            || local_key(&rhs["left"])? != key
+            || kind(fallback) != "AstExprTable"
+            || !arr(fallback, "items").is_empty()
+        {
+            return None;
+        }
+        default_refs = Some([id(unparen(lhs)), id(unparen(&rhs["left"]))]);
+    }
+    let mut fields = HashSet::new();
+    for r in b.refs.get(&key)? {
+        if default_refs.is_some_and(|ids| ids.contains(&id(r))) {
+            continue;
+        }
+        let field = b.parents[&id(r)]?;
+        if kind(field) == "AstExprCall"
+            && field["self"] != true
+            && arr(field, "args").len() == 1
+            && id(&field["args"][0]) == id(r)
+            && b.is_path(&field["func"], &["table", "clone"])
+        {
+            continue;
+        }
+        if kind(field) != "AstExprIndexName" || text(field, "op") != "." {
+            return None;
+        }
+        let (expr, parent) = ui_parent(field, b)?;
+        if targets(parent).iter().any(|target| id(target) == id(expr))
+            || (kind(parent) == "AstExprCall" && id(&parent["func"]) == id(expr))
+        {
+            return None;
+        }
+        let mut ancestor = Some(parent);
+        while let Some(node) = ancestor {
+            if kind(node).starts_with("AstType") {
+                return None;
+            }
+            if id(node) == id(function) {
+                break;
+            }
+            ancestor = b.parents[&id(node)];
+        }
+        fields.insert(text(field, "index"));
+    }
+    let layout = [
+        "Name",
+        "Size",
+        "Position",
+        "ZIndex",
+        "AnchorPoint",
+        "LayoutOrder",
+        "Text",
+        "Color",
+        "Icon",
+    ]
+    .iter()
+    .filter(|field| fields.contains(**field))
+    .count();
+    (if defaulted {
+        fields.len() >= 2 && layout >= 1
+    } else {
+        fields.len() >= 3 && layout >= 2
+    })
+    .then_some(key)
+}
+
+// Only propagate an options label when the returned object actually uses it.
+fn returns_named_object(function: &Value, options: &str, b: &Bindings<'_>) -> bool {
+    let Some(ret) = arr(&function["body"], "body").last() else {
+        return false;
+    };
+    let [result] = arr(ret, "list") else {
+        return false;
+    };
+    if kind(ret) != "AstStatReturn" {
+        return false;
+    }
+    for (node, _) in walk(&function["body"]) {
+        if kind(node) != "AstStatReturn" || id(node) == id(ret) {
+            continue;
+        }
+        let mut ancestor = b.parents[&id(node)];
+        while let Some(parent) = ancestor {
+            if kind(parent) == "AstExprFunction" {
+                if id(parent) == id(function) {
+                    return false;
+                }
+                break;
+            }
+            ancestor = b.parents[&id(parent)];
+        }
+    }
+    let mut result = unparen(result);
+    if let Some(key) = local_key(result) {
+        let Some(init) = b.values.get(&key) else {
+            return false;
+        };
+        if b.writes.contains(&key) || ui_label_changed(&key, b) {
+            return false;
+        }
+        result = unparen(init);
+    }
+    if kind(result) == "AstExprCall"
+        && result["self"] != true
+        && kind(unparen(&result["args"][0])) == "AstExprConstantString"
+    {
+        result = unparen(&result["args"][1]);
+    }
+    if kind(result) != "AstExprTable" {
+        return false;
+    }
+    let mut found = false;
+    for item in arr(result, "items") {
+        if item["key"].is_null() {
+            continue;
+        }
+        let key = unparen(&item["key"]);
+        if kind(key) != "AstExprConstantString" {
+            return false;
+        }
+        if text(key, "value") != "Name" {
+            continue;
+        }
+        let mut value = unparen(&item["value"]);
+        if kind(value) == "AstExprBinary" && text(value, "op") == "Or" {
+            value = unparen(&value["left"]);
+        }
+        if found
+            || kind(value) != "AstExprIndexName"
+            || text(value, "index") != "Name"
+            || local_key(&value["expr"]).as_deref() != Some(options)
+        {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+#[derive(Default)]
+struct UiNames {
+    names: HashMap<String, String>,
+    builders: HashMap<String, HashMap<String, usize>>,
+}
+
+impl UiNames {
+    fn record(&mut self, result: &Value, call: &Value, b: &Bindings<'_>) {
+        let function = unparen(&call["func"]);
+        if kind(call) != "AstExprCall"
+            || !arr(call, "args").is_empty()
+            || kind(function) != "AstExprFunction"
+        {
+            return;
+        }
+        let Some((ret, body)) = arr(&function["body"], "body").split_last() else {
+            return;
+        };
+        let [returned] = arr(ret, "list") else { return };
+        let Some(owner) = local_key(returned) else {
+            return;
+        };
+        let result = lkey(result);
+        if kind(ret) != "AstStatReturn" || b.writes.contains(&owner) || b.writes.contains(&result) {
+            return;
+        }
+        let mut local_table = false;
+        let mut exports = HashMap::new();
+        let mut definitions = HashSet::new();
+        for statement in body {
+            let (target, value) = match kind(statement) {
+                "AstStatLocal" => {
+                    if let ([var], [init]) = (arr(statement, "vars"), arr(statement, "values")) {
+                        let init = unparen(init);
+                        if lkey(var) == owner
+                            && kind(init) == "AstExprTable"
+                            && arr(init, "items").is_empty()
+                        {
+                            local_table = true;
+                        }
+                    }
+                    continue;
+                }
+                "AstStatLocalFunction" => continue,
+                "AstStatFunction" => (&statement["name"], &statement["func"]),
+                "AstStatAssign"
+                    if arr(statement, "vars").len() == 1 && arr(statement, "values").len() == 1 =>
+                {
+                    (&statement["vars"][0], unparen(&statement["values"][0]))
+                }
+                _ => return,
+            };
+            if local_key(&target["expr"]).as_ref() != Some(&owner) {
+                continue;
+            }
+            if kind(target) != "AstExprIndexName"
+                || exports.insert(text(target, "index"), value).is_some()
+            {
+                return;
+            }
+            definitions.insert(id(target));
+        }
+        if !local_table {
+            return;
+        }
+        exports.retain(|_, value| kind(value) == "AstExprFunction");
+        let count = |names: &[&str]| {
+            names
+                .iter()
+                .filter(|name| exports.contains_key(**name))
+                .count()
+        };
+        let components = count(&[
+            "ScreenGui",
+            "Window",
+            "Frame",
+            "Panel",
+            "Button",
+            "Text",
+            "Image",
+            "Label",
+            "TextBox",
+        ]) >= 3;
+        let behavior = count(&["BindButton", "BindInput", "BindResponsive"]) > 0
+            && count(&[
+                "FadeIn", "FadeOut", "Pulse", "Spin", "Shake", "PopIn", "Tween", "Animate",
+            ]) >= 2;
+        let (outer, inner, suffix) = match (components, behavior) {
+            (true, false) => ("uiComponents", "components", "Options"),
+            (false, true) => ("uiBehavior", "behavior", "BehaviorOptions"),
+            _ => return,
+        };
+        self.names.insert(result.clone(), outer.into());
+        self.names.insert(owner.clone(), inner.into());
+        let mut builders = HashMap::new();
+        for (name, function) in exports {
+            if let Some(key) = ui_options(function, b) {
+                if components
+                    && function["self"].is_null()
+                    && returns_named_object(function, &key, b)
+                {
+                    builders.insert(name.to_owned(), arr(function, "args").len());
+                }
+                self.names.insert(key, format!("{}{suffix}", camel(name)));
+            }
+        }
+        for target in ui_member_writes(&owner, b)
+            .into_iter()
+            .chain(ui_member_writes(&result, b))
+        {
+            if definitions.contains(&id(target)) {
+                continue;
+            }
+            if kind(target) != "AstExprIndexName" {
+                builders.clear();
+                break;
+            }
+            builders.remove(text(target, "index"));
+        }
+        // An empty map still identifies a UI call, so it cannot use the generic constructor rule.
+        self.builders.insert(owner, builders.clone());
+        self.builders.insert(result, builders);
+    }
+
+    fn properties<'a>(&self, call: &'a Value, b: &Bindings<'_>) -> Option<&'a Value> {
+        let args = arr(call, "args");
+        if kind(call) != "AstExprCall" || args.len() < 2 {
+            return None;
+        }
+        let mut func = unparen(&call["func"]);
+        if let Some(alias) = local_key(func) {
+            if let Some(initializer) = b.values.get(&alias) {
+                func = unparen(initializer);
+            }
+            if b.writes.contains(&alias) {
+                return None;
+            }
+        }
+        if let Some(methods) = local_key(&func["expr"]).and_then(|k| self.builders.get(&k)) {
+            let options = unparen(args.last()?);
+            return (kind(func) == "AstExprIndexName"
+                && call["self"] != true
+                && methods.get(text(func, "index")) == Some(&args.len())
+                && kind(options) == "AstExprTable")
+                .then_some(options);
+        }
+        (kind(unparen(&args[0])) == "AstExprConstantString"
+            && kind(unparen(&args[1])) == "AstExprTable")
+            .then(|| unparen(&args[1]))
+    }
+}
+
 fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, usize)> {
     let mut reserved: HashSet<String> = KEYWORDS.split_whitespace().map(str::to_owned).collect();
     let mut protected = HashSet::new();
@@ -1780,6 +2160,8 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
     let mut labels: HashMap<(String, String), BTreeSet<Option<String>>> = HashMap::new();
     let mut roles: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut fields: HashMap<String, Option<String>> = HashMap::new();
+    let mut ui = UiNames::default();
+    let infer_ui = !b.nodes.iter().any(|(n, _)| reflection_reference(n));
     let mut record_field = |value: &Value, field: Option<&str>| {
         if let Some(key) = local_key(value) {
             fields
@@ -1793,8 +2175,13 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
         }
     };
     for (n, _) in &b.nodes {
-        if kind(n) == "AstTypeReference" && !n["prefixLocal"].is_null() {
-            type_prefixes.insert(lkey(&n["prefixLocal"]));
+        if kind(n) == "AstTypeReference" {
+            if let Some(prefix) = n["prefix"].as_str() {
+                reserved.insert(prefix.to_owned());
+            }
+            if !n["prefixLocal"].is_null() {
+                type_prefixes.insert(lkey(&n["prefixLocal"]));
+            }
         }
         match kind(n) {
             "AstLocal" => {
@@ -1817,14 +2204,19 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
             }
             "AstStatLocal" if arr(n, "vars").len() == 1 && arr(n, "values").len() == 1 => {
                 let value = unparen(&n["values"][0]);
-                let args = arr(value, "args");
-                if kind(value) == "AstExprCall"
-                    && args.len() >= 2
-                    && kind(unparen(&args[0])) == "AstExprConstantString"
-                    && kind(unparen(&args[1])) == "AstExprTable"
-                {
+                if infer_ui {
+                    ui.record(&n["vars"][0], value, b);
+                }
+                if let Some(properties) = ui.properties(value, b) {
                     let key = lkey(&n["vars"][0]);
-                    for item in arr(unparen(&args[1]), "items") {
+                    // Keep conflicting writes visible even if only an alias receives the new label.
+                    if ui_label_changed(&key, b) {
+                        labels
+                            .entry((key.clone(), "Name".to_owned()))
+                            .or_default()
+                            .insert(None);
+                    }
+                    for item in arr(properties, "items") {
                         if item["key"].is_null() {
                             continue;
                         }
@@ -1952,7 +2344,7 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
             || protected.contains(&id(value))
             || (reflective && kind(value) == "AstExprFunction")
             || matches!(fields.get(&key), Some(None))
-            || b.writes.contains(&key)
+            || (b.writes.contains(&key) && !ui.names.contains_key(&key))
             || type_prefixes.contains(&key)
             || b.refs
                 .get(&key)
@@ -1967,7 +2359,9 @@ fn inferred_name_edits(b: &Bindings<'_>, src: &Src<'_>) -> Result<(Vec<Edit>, us
                 .and_then(|s| s.first())
                 .and_then(|v| v.as_deref())
         };
-        let mut name = stable("Name").and_then(label);
+        let mut name = stable("Name")
+            .and_then(label)
+            .or_else(|| ui.names.get(&key).cloned());
         if name.is_none()
             && kind(value) == "AstExprCall"
             && b.is_path(&value["func"], &["Instance", "new"])

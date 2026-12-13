@@ -37,7 +37,9 @@ Clock-dependent builders keep their runtime choice and any unresolved fallback.
 Cleanup removes immutable local copies even when unrelated functions reuse
 the same name. It keeps copies when a later declaration could shadow the original,
 as well as mutable captures, loop snapshots and typed aliases. Literal `Name`
-properties help name constructed objects.
+properties help name constructed objects. When a returned table exports a clear
+set of UI methods, the cleaner can distinguish `uiComponents` from `uiBehavior`
+and name options after their method, such as `buttonOptions`.
 The bytecode report describes the raw decompile; the cleaned attachment receives
 its own syntax check. Use `--no-clean` to keep the raw output.
 

@@ -811,6 +811,258 @@ fn construction_property_names_use_existing_binding_and_collision_rules() {
 }
 
 #[test]
+fn returned_ui_api_tables_get_names_from_their_exported_methods() {
+    let source = r#"local uiComponents = "reserved"
+local value = (function()
+    local api = {}
+    api.new = function(class, properties) return {class, properties} end
+    api.ScreenGui = function() return "screen" end
+    api.Button = function(parent, items)
+        items = items or {}
+        return parent .. (items.Name or "button") .. tostring(items.Size or 0)
+    end
+    api.Text = function() return "text" end
+    api.Image = function() return "image" end
+    api.Window = function() return "window" end
+    api.ItemSlot = function() return "slot" end
+    api.ProductCard = function() return "card" end
+    return api
+end)()
+local value2 = (function()
+    local api = {}
+    api.CreateSounds = function() return "sounds" end
+    api.ScreenScale = function() return "scale" end
+    api.BindResponsive = function() return "responsive" end
+    api.BindButton = function() return "button" end
+    api.Shake = function() return "shake" end
+    api.PopIn = function() return "pop" end
+    api.Spin = function() return "spin" end
+    api.PulseScale = function() return "pulse" end
+    return api
+end)()
+print(value.ScreenGui(), value.Button("parent", {Name = "button"}), value.Window(), value2.BindResponsive(), value2.PulseScale(), uiComponents)
+"#;
+    let (out, stats) = static_clean(source);
+    assert!(out.contains("local uiComponents2 = (function()"), "{out}");
+    assert!(out.contains("local uiBehavior = (function()"), "{out}");
+    assert!(out.contains("function(parent, buttonOptions)"), "{out}");
+    assert!(out.contains("buttonOptions.Name"), "{out}");
+    assert!(
+        out.contains("uiComponents2.ScreenGui()") && out.contains("uiBehavior.BindResponsive()"),
+        "{out}"
+    );
+    assert_eq!(stats["names"], 3);
+    assert_eq!(
+        source_cleanup::rename_locals_source(source).unwrap(),
+        (out.clone(), 3)
+    );
+    assert_eq!(
+        source_cleanup::clean_helpers_source(source, false)
+            .unwrap()
+            .0,
+        source
+    );
+    assert_eq!(run(source), run(&out));
+    assert_eq!(static_clean(&out).0, out);
+
+    let ambiguous = "local value = (function() local api = {}; api.Button = function() end; return api end)()\nreturn value\n";
+    assert_eq!(static_clean(ambiguous).0, ambiguous);
+}
+
+#[test]
+fn returned_ui_api_names_keep_table_identity_options_and_factory_labels() {
+    let source = r#"local buttonOptions = 'reserved'
+local value = (function()
+    local items = {}
+    items.Colors = {}
+    function items.ScreenGui() return items end
+    items.Frame = function() return 'frame' end
+    items.Button = function(parent, items2)
+        items2 = table.clone(items2 or {})
+        local function read(items2) return items2.Name end
+        return {Name = items2.Name or 'default', Size = items2.Size, Read = read}
+    end
+    items.Window = function(parent, argument) return argument.Size, argument.Position, argument.Title end
+    return items
+end)()
+local make = value.Button
+local value2 = make(nil, {Name = 'Open Panel', Size = 7})
+local value3 = value.Button(nil, {Name = 'Close Panel', Size = 4})
+print(value.ScreenGui() == value, value2.Read(value3), value2.Size, buttonOptions, make(nil).Name)
+"#;
+    let (out, count) = source_cleanup::rename_locals_source(source).unwrap();
+    for expected in [
+        "local uiComponents = (function()",
+        "local components = {}",
+        "return components",
+        "function(parent, buttonOptions2)",
+        "buttonOptions2 = table.clone(buttonOptions2 or {})",
+        "read(items2) return items2.Name",
+        "function(parent, windowOptions)",
+        "local openPanel = make(",
+        "local closePanel = uiComponents.Button(",
+    ] {
+        assert!(out.contains(expected), "{expected}\n{out}");
+    }
+    assert_eq!(count, 6);
+    assert_eq!(run(&out), run(source));
+    assert_eq!(static_clean(source).0, out);
+    assert_eq!(source_cleanup::rename_locals_source(&out).unwrap().1, 0);
+}
+
+#[test]
+fn returned_ui_api_names_avoid_unbound_type_namespaces() {
+    let source = "local value=make('Frame',{Name='Toolbar'})\ntype Row=toolbar.Row\nreturn value\n";
+    let (out, count) = source_cleanup::rename_locals_source(source).unwrap();
+    assert_eq!(
+        out,
+        "local toolbar2=make('Frame',{Name='Toolbar'})\ntype Row=toolbar.Row\nreturn toolbar2\n"
+    );
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn returned_ui_api_names_require_direct_exports_and_unambiguous_parameters() {
+    let template = "local value = (function()\nlocal items = {}\nitems.ScreenGui = function() end\nitems.Button = function() end\nitems.Text = function() end\nitems.Window = function() end\nitems.Image = function() end\nitems.Frame = function() end\nitems.new = function() end\nBODY\nreturn items\nend)()\nreturn value\n";
+    for extra in [
+        "items = other", "items[key] = fn", "if skip then return other end", "items.Button = false",
+        "items.BindButton = function() end\nitems.BindInput = function() end\nitems.FadeIn = function() end\nitems.Pulse = function() end",
+    ] {
+        let source = template.replace("BODY", extra);
+        assert_eq!(source_cleanup::rename_locals_source(&source).unwrap(), (source, 0));
+    }
+    for body in [
+        "items2 = items2 or {} return items2.Name, items2.Name",
+        "items2 = other return items2.Size, items2.Name, items2.Position",
+        "items2 = items2 or {} local function reset() items2 = {} end return items2.Size, items2.Name",
+        "items2 = items2 or {} items2.Size = 4 return items2.Name, items2.Position",
+        "items2 = items2 or {} return items2:Create(), items2.Size, items2.Name",
+        "items2 = items2 or {} type Widget = items2.Widget return items2.Size, items2.Name",
+    ] {
+        let method = format!("items.Panel = function(parent, items2) {body} end");
+        let (out, _) = source_cleanup::rename_locals_source(&template.replace("BODY", &method)).unwrap();
+        assert!(out.contains("function(parent, items2)"), "{out}");
+    }
+    let nested = template
+        .replace("items.ScreenGui", "local function setup() items.ScreenGui")
+        .replace("BODY", "end");
+    assert_eq!(source_cleanup::rename_locals_source(&nested).unwrap().1, 0);
+    let reflective = template.replace("BODY", "local inspect = debug.info");
+    assert_eq!(
+        source_cleanup::rename_locals_source(&reflective).unwrap().1,
+        0
+    );
+    let method = "items.Panel = function(parent, items2) items2 = items2 or {} return {Size=items2.Size,Name=items2.Name} end";
+    for use_site in [
+        "local make = value.Panel; make = other; local value2 = make(nil, {Name='Wrong'})",
+        "local value2 = value.Unknown(nil, {Name='Wrong'})",
+        "local value2 = value.Panel(nil, 0, {Name='Wrong'})",
+        "local value2 = value.Panel(nil, {Name='Wrong', [key]='Changed'})",
+        "local value2 = value.Panel(nil, {Name='Wrong'}); value2.Name='Changed'",
+        "local function f(value) local value2 = value.Panel(nil, {Name='Wrong'}) end",
+    ] {
+        let source = template
+            .replace("BODY", method)
+            .replace("return value", use_site);
+        let (out, _) = source_cleanup::rename_locals_source(&source).unwrap();
+        assert!(out.contains("local value2 ="), "{out}");
+    }
+}
+
+#[test]
+fn returned_ui_api_names_ignore_grouped_calls_and_type_only_fields() {
+    for body in [
+        "return items.Name, (items.Create)()",
+        "type T = typeof({items.Name, items.Size}) return nil",
+    ] {
+        let source = UI_EXPORTS.replace("return {Name=items.Name, Size=items.Size}", body);
+        let (out, _) = source_cleanup::rename_locals_source(&source).unwrap();
+        assert!(out.contains("function(parent, items)"), "{out}");
+    }
+}
+
+const UI_EXPORTS: &str = r#"local ui = (function()
+    local api = {}
+    api.Frame = function() end
+    api.Button = function() end
+    api.Panel = function(parent, items)
+        items = items or {}
+        return {Name=items.Name, Size=items.Size}
+    end
+    return api
+end)()
+"#;
+
+#[test]
+fn returned_ui_api_names_reject_replaced_builders() {
+    for change in [
+        "ui.Panel = other",
+        "local ref: any = ui; ref.Panel = other",
+        "local function replace(key) ui[key] = other end",
+        "local make = ui.Panel; make = other",
+    ] {
+        let call = if change.starts_with("local make") {
+            "make"
+        } else {
+            "ui.Panel"
+        };
+        let source = format!(
+            "{UI_EXPORTS}{change}\nlocal value = {call}('Frame', {{Name='Wrong'}})\nreturn value\n"
+        );
+        let (out, _) = source_cleanup::rename_locals_source(&source).unwrap();
+        assert!(out.contains("local value ="), "{out}");
+    }
+    let source = UI_EXPORTS.replace(
+        "return api",
+        "local function change() api.Panel = other end return api",
+    );
+    let (out, _) = source_cleanup::rename_locals_source(&format!(
+        "{source}local value = ui.Panel(nil, {{Name='Wrong'}})\n"
+    ))
+    .unwrap();
+    assert!(out.contains("local value ="), "{out}");
+}
+
+#[test]
+fn returned_ui_api_names_require_the_returned_objects_name() {
+    for result in [
+        "items.Name ~= nil and items.Size ~= nil",
+        "{Name='Other', Size=items.Size, Title=items.Name}",
+        "items.Name, items.Size",
+    ] {
+        let source = UI_EXPORTS.replace("{Name=items.Name, Size=items.Size}", result);
+        let source = format!("{source}local flag = ui.Panel(nil, {{Name='Wrong'}})\nprint(flag)\n");
+        let (out, _) = source_cleanup::rename_locals_source(&source).unwrap();
+        assert!(out.contains("local flag ="), "{out}");
+    }
+}
+
+#[test]
+fn returned_ui_api_names_use_the_correct_argument_even_with_a_string_parent() {
+    let api = UI_EXPORTS.replace("function(parent, items)", "function(kind, parent, items)");
+    let source = format!("{api}local make = ui.Panel\nlocal value = make('Frame', {{Name='Container'}}, {{Name='Child'}})\nlocal value2 = ui.Panel('Frame', {{Name='Container'}})\nprint(value.Name, value2.Name)\n");
+    let (out, _) = source_cleanup::rename_locals_source(&source).unwrap();
+    assert!(
+        out.contains("local child = make(") && out.contains("local value2 ="),
+        "{out}"
+    );
+    assert_eq!(run(&out), run(&source));
+}
+
+#[test]
+fn returned_ui_api_names_skip_labels_changed_through_an_alias() {
+    for change in [
+        "ref.Name = 'Changed'",
+        "local other: any = ref; other[key] = 'Changed'",
+        "local function reset() ref['Name'] = 'Changed' end",
+    ] {
+        let source = format!("{UI_EXPORTS}local value = ui.Panel(nil, {{Name='First'}})\nlocal ref: any = value\n{change}\nreturn value\n");
+        let (out, _) = source_cleanup::rename_locals_source(&source).unwrap();
+        assert!(out.contains("local value ="), "{out}");
+    }
+}
+
+#[test]
 fn names_use_bindings_stable_gui_labels_json_roles_and_collisions() {
     let src="local value=player.Character\nlocal flag=configuration.AutoDive or false\nlocal waitForChild2=storage:WaitForChild(('Core'),15)\nreturn value,flag,waitForChild2\n";
     let (out, stats) = static_clean(src);
