@@ -36,5 +36,6 @@ pub mod service;
 pub mod source_cleanup;
 pub mod static_image;
 pub mod stateful_image;
+pub mod stream_loader;
 pub mod tracer;
 pub mod unflatten;

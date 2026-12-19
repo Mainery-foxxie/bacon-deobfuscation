@@ -265,6 +265,16 @@ pub fn detect(data: &[u8], max_bytes: usize) -> Result<Value> {
         ));
     }
     let normalized = astutil::normalize_source(data);
+    if crate::stream_loader::matches(&normalized) {
+        return Ok(answer(
+            "bacon_guard",
+            1.0,
+            "Bacon Guard packed stream loader".into(),
+            banner(&astutil::latin1(&normalized)),
+            "packed string stage and encrypted stream delivery are recognized; run it to fetch the payload from the stream server".into(),
+            true,
+        ));
+    }
     if crate::stateful_image::matches_source(&normalized) {
         return Ok(answer(
             "bacon_guard",
@@ -684,11 +694,83 @@ fn clean_delivery(
 }
 
 pub fn run(data: &[u8], options: &Options, progress: Progress<'_>) -> Result<Output> {
+    run_at(data, options, progress, 0)
+}
+
+fn run_at(data: &[u8], options: &Options, progress: Progress<'_>, depth: u32) -> Result<Output> {
     validate(data, options.max_bytes)?;
     if options.sandbox_only {
         return sandbox(data, options, progress);
     }
     let start = Instant::now();
+    if crate::stream_loader::matches(data) {
+        let step = stage(progress, "stream");
+        let payload = crate::stream_loader::resolve(
+            data,
+            options.max_bytes,
+            Duration::from_secs(options.sandbox_timeout.clamp(5, 30)),
+        )?;
+        if crate::stream_loader::matches(&payload) {
+            if depth >= 3 {
+                return Err(Error::new("unsupported", "the stream loader chain is too deep"));
+            }
+            return run_at(&payload, options, progress, depth + 1);
+        }
+        if depth < 3 && loader::analyze(&astutil::normalize_source(&payload)).is_ok() {
+            return run_at(&payload, options, progress, depth + 1);
+        }
+        let text = String::from_utf8_lossy(&payload).into_owned();
+        let mut info = json!({"warnings":[],"delivery":"encrypted stream","source_sha256":format!("{:x}", Sha256::digest(data)),"lines":text.bytes().filter(|b| *b == b'\n').count()});
+        info["verification"] = json!({"raw_syntax":"not run","delivered_syntax":"not run","raw_bytecode":"not run","raw_applies_to_delivery":false,"fake_trace":"not run"});
+        if options.verify {
+            let checked = compile_check(&text).unwrap_or_else(|error| json!({"ok":null,"message":format!("compile check unavailable: {}", messages::scrub(&error.message)),"bytecode":null}));
+            match checked["ok"].as_bool() {
+                Some(true) => {
+                    info["syntax_ok"] = json!(true);
+                    info["verification"]["raw_syntax"] = json!("passed");
+                    info["verification"]["delivered_syntax"] = json!("passed");
+                }
+                Some(false) => warning(
+                    &mut info,
+                    format!(
+                        "the result has a syntax error: {}",
+                        checked["message"].as_str().unwrap_or("unknown error")
+                    ),
+                ),
+                _ => warning(
+                    &mut info,
+                    checked["message"].as_str().unwrap_or("compile check unavailable"),
+                ),
+            }
+        }
+        let mut trace = None;
+        if options.trace {
+            match tracer::run(&payload, &trace_options(options, "the stream payload")) {
+                Ok(report) => {
+                    info["trace"] = report["summary"].clone();
+                    info["verification"]["fake_trace"] = json!("observed");
+                    trace = Some(report);
+                }
+                Err(error) => warning(
+                    &mut info,
+                    format!(
+                        "the fake Roblox run failed: {}",
+                        messages::scrub(&error.message)
+                    ),
+                ),
+            }
+        }
+        let mut timings = Map::new();
+        timings.insert("stream".into(), seconds(step));
+        timings.insert("total".into(), seconds(start));
+        info["timings"] = Value::Object(timings);
+        return Ok(Output {
+            text: Some(text),
+            info,
+            trace,
+            raw: None,
+        });
+    }
     let source = astutil::normalize_source(data);
     let source_text = astutil::latin1(&source);
     let found_banner = banner(&source_text);

@@ -310,7 +310,7 @@ async fn request(
     let mut response = client
         .get(url.clone())
         .header("User-Agent", agent)
-        .header("Accept", "text/plain, */*;q=0.5")
+        .header("Accept", "*/*")
         .header("Accept-Encoding", "gzip, identity")
         .header("Cache-Control", "no-cache")
         .send()
