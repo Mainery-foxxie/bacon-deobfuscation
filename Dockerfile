@@ -1,0 +1,49 @@
+FROM debian:bookworm-slim AS luau
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && curl --fail --location --silent --show-error \
+       https://github.com/luau-lang/luau/releases/download/0.749/luau-ubuntu.zip -o /tmp/luau.zip \
+    && echo 'f568cabf32f3ab69ce164de023cc0a089027092395b03ac66ec7093570f11bc4  /tmp/luau.zip' | sha256sum -c - \
+    && unzip /tmp/luau.zip luau luau-ast luau-compile -d /luau \
+    && chmod 755 /luau/*
+
+FROM rust:1.100.1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --locked --release -j 1 --bin bgdeobf \
+    && strip target/release/bgdeobf
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /src/target/release/bgdeobf /app/bgdeobf
+COPY --from=luau /luau/ /app/lua_bin/
+COPY --chown=10001:10001 test/samples/safe_vm.lua /tmp/bgdeobf-safe.lua
+ENV BGDEOBF_LUAU_DIR=/app/lua_bin \
+    PREFIX=! \
+    PREFIX_COMMANDS=true \
+    ALLOWED_CHANNELS=1571523290353377382 \
+    GUILD_ID=1525943679133552811 \
+    WORKERS=1 \
+    MAX_QUEUE=2
+USER 10001:10001
+# The Railway builder denies setsid(); production jobs still use the isolated worker.
+RUN set -eu; \
+    /app/bgdeobf --check; \
+    mkdir /tmp/bgdeobf-smoke; \
+    export TMPDIR=/tmp/bgdeobf-smoke; \
+    /app/bgdeobf /tmp/bgdeobf-safe.lua --no-clean --in-process -o /tmp/bgdeobf-recovered.lua; \
+    test "$(/app/lua_bin/luau /tmp/bgdeobf-recovered.lua)" = "$(printf 'safe fixture\t41')"; \
+    /app/bgdeobf /tmp/bgdeobf-safe.lua --in-process -o /tmp/bgdeobf-cleaned.lua; \
+    test "$(/app/lua_bin/luau /tmp/bgdeobf-cleaned.lua)" = "$(printf 'safe fixture\t41')"; \
+    rm /tmp/bgdeobf-cleaned.lua; \
+    printf 'local x = = 1' > /tmp/bgdeobf-invalid.lua; \
+    if /app/bgdeobf /tmp/bgdeobf-invalid.lua --no-clean -o /tmp/bgdeobf-invalid-result.lua; then exit 1; else test "$?" -eq 2; fi; \
+    test ! -e /tmp/bgdeobf-invalid-result.lua; \
+    test -z "$(ls -A "$TMPDIR")"; \
+    rm /tmp/bgdeobf-safe.lua /tmp/bgdeobf-recovered.lua /tmp/bgdeobf-invalid.lua; \
+    rmdir "$TMPDIR"
+CMD ["/app/bgdeobf", "--bot"]

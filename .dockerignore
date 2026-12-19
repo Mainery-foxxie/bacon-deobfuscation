@@ -1,0 +1,14 @@
+.git
+.cursor
+.superpowers
+.env
+.env.*
+!.env.example
+target
+lua_bin
+*.exe
+docs
+test/*
+!test/samples
+test/samples/*
+!test/samples/safe_vm.lua

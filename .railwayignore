@@ -1,0 +1,12 @@
+.git
+.github
+.superpowers
+.env
+.env.*
+!.env.example
+target
+results
+lua_bin
+*.exe
+docs
+tools
