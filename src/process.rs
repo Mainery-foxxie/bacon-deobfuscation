@@ -744,13 +744,13 @@ mod platform {
                         return Err(std::io::Error::last_os_error());
                     }
                     let current = unsafe { current.assume_init() };
-                    let hard = if current.rlim_max == libc::RLIM_INFINITY {
+                    let available_hard = if current.rlim_max == libc::RLIM_INFINITY {
                         None
                     } else {
                         Some(current.rlim_max as u64)
                     };
-                    let soft = cap_resource_limit(soft, hard);
-                    let hard = cap_resource_limit(hard.unwrap_or(u64::MAX), hard);
+                    let soft = cap_resource_limit(soft, available_hard);
+                    let hard = cap_resource_limit(hard, available_hard);
                     let r = libc::rlimit {
                         rlim_cur: soft as libc::rlim_t,
                         rlim_max: hard as libc::rlim_t,
