@@ -33,6 +33,11 @@ pub fn capture(command: Command, limits: &Limits) -> Result<Capture> {
 pub(crate) static IN_WORKER: AtomicBool = AtomicBool::new(false);
 type OutputObserver<'a> = Option<&'a mut dyn FnMut(&[u8])>;
 
+#[cfg(any(unix, test))]
+fn cap_resource_limit(requested: u64, hard: Option<u64>) -> u64 {
+    hard.map_or(requested, |hard| requested.min(hard))
+}
+
 /// The observer runs on the caller's thread and sees bounded incremental stdout.
 pub(crate) fn capture_with(
     command: Command,
@@ -273,6 +278,18 @@ impl Drop for Reap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_limit_is_capped_by_a_finite_hard_limit() {
+        assert_eq!(
+            cap_resource_limit(3 * 1024 * 1024 * 1024, Some(1024 * 1024 * 1024)),
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            cap_resource_limit(3 * 1024 * 1024 * 1024, None),
+            3 * 1024 * 1024 * 1024
+        );
+    }
 
     struct Worker {
         pid: u32,
@@ -722,6 +739,18 @@ mod platform {
                 #[cfg(not(target_os = "linux"))]
                 type Resource = libc::c_int;
                 fn set(resource: Resource, soft: u64, hard: u64) -> std::io::Result<()> {
+                    let mut current = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+                    if unsafe { libc::getrlimit(resource, current.as_mut_ptr()) } != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let current = unsafe { current.assume_init() };
+                    let hard = if current.rlim_max == libc::RLIM_INFINITY {
+                        None
+                    } else {
+                        Some(current.rlim_max as u64)
+                    };
+                    let soft = cap_resource_limit(soft, hard);
+                    let hard = cap_resource_limit(hard.unwrap_or(u64::MAX), hard);
                     let r = libc::rlimit {
                         rlim_cur: soft as libc::rlim_t,
                         rlim_max: hard as libc::rlim_t,
