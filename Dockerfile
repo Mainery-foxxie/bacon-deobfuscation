@@ -30,14 +30,14 @@ ENV BGDEOBF_LUAU_DIR=/app/lua_bin \
     WORKERS=1 \
     MAX_QUEUE=2
 USER 10001:10001
-# The Railway builder denies setsid(); production jobs still use the isolated worker.
+# Keep the build smoke check on the same isolated-worker path as production.
 RUN set -eu; \
     /app/bgdeobf --check; \
     mkdir /tmp/bgdeobf-smoke; \
     export TMPDIR=/tmp/bgdeobf-smoke; \
-    /app/bgdeobf /tmp/bgdeobf-safe.lua --no-clean --in-process -o /tmp/bgdeobf-recovered.lua; \
+    /app/bgdeobf /tmp/bgdeobf-safe.lua --no-clean -o /tmp/bgdeobf-recovered.lua; \
     test "$(/app/lua_bin/luau /tmp/bgdeobf-recovered.lua)" = "$(printf 'safe fixture\t41')"; \
-    /app/bgdeobf /tmp/bgdeobf-safe.lua --in-process -o /tmp/bgdeobf-cleaned.lua; \
+    /app/bgdeobf /tmp/bgdeobf-safe.lua -o /tmp/bgdeobf-cleaned.lua; \
     test "$(/app/lua_bin/luau /tmp/bgdeobf-cleaned.lua)" = "$(printf 'safe fixture\t41')"; \
     rm /tmp/bgdeobf-cleaned.lua; \
     printf 'local x = = 1' > /tmp/bgdeobf-invalid.lua; \
