@@ -1,0 +1,19 @@
+name: fetch-paste
+on:
+  workflow_dispatch:
+    inputs:
+      slug:
+        required: true
+        type: string
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Capture paste payload
+        run: node tools/fetch_paste.cjs "${{ inputs.slug }}" capture-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paste-payload
+          path: capture-out/stage3.payload.lua
+          if-no-files-found: error
