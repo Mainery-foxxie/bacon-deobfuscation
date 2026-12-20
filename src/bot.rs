@@ -547,6 +547,17 @@ impl Handler {
                 })?;
             (data, safe_stem(&fetch::url_stem(url)))
         };
+        {
+            let head: String = String::from_utf8_lossy(&data[..data.len().min(120)])
+                .escape_debug()
+                .collect();
+            eprintln!(
+                "download len={} stream_matches={} head={}",
+                data.len(),
+                crate::stream_loader::matches(&data),
+                head
+            );
+        }
         if data.len() > self.cfg.max_bytes() {
             return Err(Error::new(
                 "input",
