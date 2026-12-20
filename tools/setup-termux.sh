@@ -8,7 +8,7 @@ fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd -- "$repo"
-pkg install -y rust clang make pkg-config luau nodejs-lts curl git nano
+pkg install -y rust clang make pkg-config openssl luau nodejs-lts curl git nano
 
 for tool in luau luau-ast luau-compile; do
     if [[ ! -x "$PREFIX/bin/$tool" ]]; then

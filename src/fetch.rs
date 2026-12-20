@@ -292,6 +292,7 @@ async fn request(
         .host_str()
         .ok_or_else(|| error("bad_url", "invalid URL"))?;
     let client = reqwest::Client::builder()
+        .use_native_tls()
         .no_proxy()
         .no_gzip()
         .no_deflate()

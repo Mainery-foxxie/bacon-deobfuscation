@@ -664,6 +664,7 @@ fn random_bytes(label: &[u8], len: usize) -> Vec<u8> {
 
 fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .use_native_tls()
         .timeout(timeout)
         .user_agent(USER_AGENT)
         .build()

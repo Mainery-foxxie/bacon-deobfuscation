@@ -378,7 +378,7 @@ async fn redirects_use_validated_addresses_and_current_host_headers() {
     let calls = net.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].2, fetch::USER_AGENT);
-    assert_eq!(calls[1].2, "Delta");
+    assert_eq!(calls[1].2, "Roblox/WinInet");
     assert_eq!(calls[0].1, vec!["8.8.8.8:443".parse().unwrap()]);
     assert_eq!(net.resolutions.lock().unwrap().len(), 2);
 }
