@@ -1,0 +1,17 @@
+name: probe-paste
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch paste raw with several agents
+        run: |
+          for ua in "Delta" "Roblox/WinInet"; do
+            echo "== UA: $ua =="
+            curl -s -A "$ua" -H "Accept: */*" -H "Cache-Control: no-cache" -o /tmp/out.txt -w "code=%{http_code} size=%{size_download}\n" "https://paste-web.baconbossscript.workers.dev/raw/QneKc6ou5h"
+            head -c 160 /tmp/out.txt; echo
+          done
+          echo "== curl default UA =="
+          curl -s -o /tmp/out.txt -w "code=%{http_code} size=%{size_download}\n" "https://paste-web.baconbossscript.workers.dev/raw/QneKc6ou5h"
+          head -c 160 /tmp/out.txt; echo
