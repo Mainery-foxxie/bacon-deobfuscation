@@ -671,6 +671,131 @@ fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
         .map_err(|e| err("loader", format!("could not start the stream client: {e}")))
 }
 
+/// The paste server answers reqwest clients from datacenter addresses with
+/// an anti-dump stub, but accepts the system curl client (verified from a
+/// GitHub Actions runner). Prefer curl for paste hosts; fall back to
+/// reqwest only when no curl binary exists.
+fn curl_request(
+    post: bool,
+    url: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+    max: usize,
+) -> Option<Result<(u16, String)>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let program = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-s",
+        "--max-time",
+        &timeout.as_secs().max(1).to_string(),
+        "--max-filesize",
+        &max.to_string(),
+        "-A",
+        "Delta",
+        "-H",
+        "Accept: */*",
+        "-H",
+        "Cache-Control: no-cache",
+    ]);
+    if post {
+        cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]);
+    }
+    cmd.args(["-w", "\n%{http_code}", url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(if post { Stdio::piped() } else { Stdio::null() });
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(Err(err(
+                "loader",
+                format!("could not reach the paste server: {e}"),
+            )))
+        }
+    };
+    if let Some(bytes) = body {
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(bytes).is_err() {
+                let _ = child.kill();
+                return Some(Err(err(
+                    "loader",
+                    "could not send the stream request",
+                )));
+            }
+        }
+    }
+    let out = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(e) => {
+            return Some(Err(err(
+                "loader",
+                format!("could not reach the paste server: {e}"),
+            )))
+        }
+    };
+    if out.status.code() == Some(63) {
+        return Some(Err(err("too_big", "the paste server answer exceeds the limit")));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let Some(at) = text.rfind('\n') else {
+        return Some(Err(err("loader", "the paste server answer was malformed")));
+    };
+    let Ok(status) = text[at + 1..].trim().parse::<u16>() else {
+        return Some(Err(err("loader", "the paste server answer was malformed")));
+    };
+    if text.len() - (at + 1) > max + 4 {
+        return Some(Err(err("too_big", "the paste server answer exceeds the limit")));
+    }
+    Some(Ok((status, text[..at].to_owned())))
+}
+
+fn paste_request(
+    post: bool,
+    url: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+    max: usize,
+) -> Result<(u16, String)> {
+    if let Some(result) = curl_request(post, url, body, timeout, max) {
+        return result;
+    }
+    let client = http_client(timeout)?;
+    let response = if post {
+        client
+            .post(url)
+            .header("Accept", "*/*")
+            .header("Content-Type", "application/json")
+            .body(body.unwrap_or_default().to_vec())
+            .send()
+    } else {
+        client.get(url).header("Accept", "*/*").send()
+    }
+    .map_err(|e| err("loader", format!("could not reach the paste server: {e}")))?;
+    let status = response.status().as_u16();
+    Ok((status, read_capped(response, max)?))
+}
+
+/// Fetch a raw paste through curl when the URL is on a known paste host.
+/// Returns `None` for any other URL so callers keep their normal fetch path.
+pub fn fetch_paste_raw(url: &str, max: usize, timeout: Duration) -> Option<Result<Vec<u8>>> {
+    let parsed = allowed_url(url, "/raw/")?;
+    Some(
+        paste_request(false, parsed.as_str(), None, timeout, max).and_then(|(status, body)| {
+            if status == 200 {
+                Ok(body.into_bytes())
+            } else {
+                Err(err(
+                    "loader",
+                    format!("the paste server answered HTTP {status}"),
+                ))
+            }
+        }),
+    )
+}
+
 fn read_capped(response: reqwest::blocking::Response, max: usize) -> Result<String> {
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Err(err("too_big", "the stream server answer exceeds the limit"));
@@ -726,15 +851,8 @@ fn exchange(params: &StreamParams, max_bytes: usize, timeout: Duration) -> Resul
     })
     .to_string();
     let max_response = max_bytes.saturating_mul(2).saturating_add(1_000_000);
-    let response = http_client(timeout)?
-        .post(url.as_str())
-        .header("Accept", "*/*")
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .map_err(|e| err("loader", format!("could not reach the stream server: {e}")))?;
-    let status = response.status().as_u16();
-    let text = read_capped(response, max_response)?;
+    let (status, text) =
+        paste_request(true, url.as_str(), Some(body.as_bytes()), timeout, max_response)?;
     if status != 200 {
         let detail: String = crate::messages::scrub(text.trim())
             .chars()
@@ -788,13 +906,7 @@ fn exchange(params: &StreamParams, max_bytes: usize, timeout: Duration) -> Resul
 fn fetch_inner(raw_url: &str, max_response: usize, timeout: Duration) -> Result<StreamParams> {
     let url = allowed_url(raw_url, "/raw/")
         .ok_or_else(|| err("unsupported", "raw URL is not on a known Bacon Guard host"))?;
-    let response = http_client(timeout)?
-        .get(url.as_str())
-        .header("Accept", "*/*")
-        .send()
-        .map_err(|e| err("loader", format!("could not re-fetch the loader: {e}")))?;
-    let status = response.status().as_u16();
-    let text = read_capped(response, max_response)?;
+    let (status, text) = paste_request(false, url.as_str(), None, timeout, max_response)?;
     if status != 200 {
         return Err(err(
             "loader",

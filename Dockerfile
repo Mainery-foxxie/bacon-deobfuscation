@@ -19,7 +19,7 @@ RUN cargo build --locked --release -j 1 --bin bgdeobf \
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libstdc++6 libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 libssl3 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/target/release/bgdeobf /app/bgdeobf

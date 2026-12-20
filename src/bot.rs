@@ -530,21 +530,48 @@ impl Handler {
                 .await
                 .map_err(|_| Error::new("internal", "download service closed"))?;
             let url = q.url.as_deref().unwrap();
-            let data = self
-                .network
-                .download(
-                    url,
-                    self.cfg.max_bytes(),
-                    &self.cfg.url_hosts,
-                    self.cfg.url_timeout,
-                )
-                .await
-                .map_err(|e| {
-                    Error::new(
-                        "input",
-                        messages::explain_fetch(&e.code, &e.message, self.cfg.max_mb),
-                    )
-                })?;
+            let paste_owned = url.to_owned();
+            let max_bytes = self.cfg.max_bytes();
+            let url_timeout = self.cfg.url_timeout;
+            let paste = tokio::task::spawn_blocking(move || {
+                crate::stream_loader::fetch_paste_raw(&paste_owned, max_bytes, url_timeout)
+            })
+            .await
+            .ok()
+            .flatten();
+            let data = match paste {
+                Some(fetched) => {
+                    let bytes = fetched.map_err(|e| {
+                        Error::new(
+                            "input",
+                            messages::explain_fetch(&e.code, &e.message, self.cfg.max_mb),
+                        )
+                    })?;
+                    crate::fetch::decode_body(&bytes, "", "text/plain", self.cfg.max_bytes())
+                        .map_err(|e| {
+                            Error::new(
+                                "input",
+                                messages::explain_fetch(&e.code, &e.message, self.cfg.max_mb),
+                            )
+                        })?
+                }
+                None => {
+                    self.network
+                        .download(
+                            url,
+                            self.cfg.max_bytes(),
+                            &self.cfg.url_hosts,
+                            self.cfg.url_timeout,
+                        )
+                        .await
+                        .map_err(|e| {
+                            Error::new(
+                                "input",
+                                messages::explain_fetch(&e.code, &e.message, self.cfg.max_mb),
+                            )
+                        })?
+                }
+            };
             (data, safe_stem(&fetch::url_stem(url)))
         };
         {
