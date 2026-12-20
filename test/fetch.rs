@@ -1134,7 +1134,7 @@ async fn four_redirect_agent_cases_and_compressed_redirect_content_headers_are_f
             ordinary,
             bacon.as_str(),
             fetch::USER_AGENT,
-            "Delta",
+            "Roblox/WinInet",
         ),
         (
             bacon.as_str(),

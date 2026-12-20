@@ -14,6 +14,8 @@ use url::Url;
 
 pub const USER_AGENT: &str = "Delta";
 pub const ROBLOX_PASTE_HOST: &str = "paste-web.baconbossscript.workers.dev";
+const ROBLOX_STREAM_HOST: &str = "paste-web.baconbossscripts.workers.dev";
+const ROBLOX_AGENT: &str = "Roblox/WinInet";
 fn error(code: &str, msg: &str) -> Error {
     Error::new(code, msg)
 }
@@ -388,6 +390,19 @@ pub fn decode_body(body: &[u8], encoding: &str, content_type: &str, max: usize) 
     Ok(out)
 }
 
+/// The paste server answers the default bot agent with an anti-dump stub
+/// from datacenter addresses; a real Roblox client agent gets the loader.
+fn agent_for_host<'a>(host: &str, user_agent: &'a str) -> &'a str {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if user_agent == USER_AGENT
+        && (host == ROBLOX_PASTE_HOST || host == ROBLOX_STREAM_HOST)
+    {
+        ROBLOX_AGENT
+    } else {
+        user_agent
+    }
+}
+
 async fn one(
     url: &str,
     max: usize,
@@ -411,7 +426,8 @@ async fn one(
         if budget.is_zero() {
             return Err(timeout_error());
         }
-        let response = transport.get(&u, &addresses, max, budget, user_agent).await?;
+        let agent = agent_for_host(host, user_agent);
+        let response = transport.get(&u, &addresses, max, budget, agent).await?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .location
