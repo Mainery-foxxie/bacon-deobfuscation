@@ -42,6 +42,7 @@ pub struct Config {
     pub url_hosts: Vec<String>,
     pub url_timeout: Duration,
     pub max_wait: Duration,
+    pub gh_paste_token: Option<String>,
 }
 impl Config {
     pub fn from_env(env: &BTreeMap<String, String>) -> Result<Self> {
@@ -166,6 +167,10 @@ impl Config {
             url_hosts,
             url_timeout: Duration::from_secs(25),
             max_wait: Duration::from_secs(13 * 60),
+            gh_paste_token: env
+                .get("GH_PASTE_TOKEN")
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_owned()),
         })
     }
     pub fn max_bytes(&self) -> usize {
@@ -373,6 +378,169 @@ async fn catch_job<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
     .await
 }
 
+pub fn paste_slug(url: &str) -> Option<String> {
+    for host in [
+        "paste-web.baconbossscript.workers.dev",
+        "paste-web.baconbossscripts.workers.dev",
+    ] {
+        if let Some(rest) = url.strip_prefix(&format!("https://{host}/raw/")) {
+            let slug = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if (1..=100).contains(&slug.len())
+                && slug
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Some(slug.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+async fn gh_json(
+    client: &reqwest::Client,
+    token: &str,
+    path: &str,
+) -> Result<serde_json::Value> {
+    let resp = client
+        .get(format!(
+            "https://api.github.com/repos/Mainery-foxxie/bacon-deobfuscation{path}"
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| Error::new("loader", format!("GitHub paste capture failed: {e}")))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(Error::new(
+            "loader",
+            format!("GitHub paste capture answered HTTP {}", status.as_u16()),
+        ));
+    }
+    serde_json::from_str(&text)
+        .map_err(|e| Error::new("loader", format!("GitHub paste capture answer was malformed: {e}")))
+}
+
+/// The paste server baits this host's egress range, so capture the payload
+/// on a GitHub Actions runner (which the server accepts) and download the
+/// authenticated payload artifact it uploads.
+async fn github_paste_payload(token: &str, slug: &str, timeout: Duration) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let client = reqwest::Client::builder()
+        .use_native_tls()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| Error::new("loader", format!("GitHub paste capture client failed: {e}")))?;
+    let runs_path = "/actions/workflows/fetch-paste.yml/runs?per_page=5";
+    let before = gh_json(&client, token, runs_path)
+        .await
+        .ok()
+        .and_then(|v| v["workflow_runs"][0]["id"].as_i64())
+        .unwrap_or(0);
+    let dispatched = client
+        .post("https://api.github.com/repos/Mainery-foxxie/bacon-deobfuscation/actions/workflows/fetch-paste.yml/dispatches")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .json(&serde_json::json!({"ref": "main", "inputs": {"slug": slug}}))
+        .send()
+        .await
+        .map_err(|e| Error::new("loader", format!("GitHub paste capture dispatch failed: {e}")))?;
+    if !dispatched.status().is_success() {
+        return Err(Error::new(
+            "loader",
+            format!(
+                "GitHub paste capture dispatch answered HTTP {}",
+                dispatched.status().as_u16()
+            ),
+        ));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut run_id = None;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let runs = gh_json(&client, token, runs_path).await?;
+        run_id = runs["workflow_runs"]
+            .as_array()
+            .and_then(|a| a.iter().find_map(|r| r["id"].as_i64().filter(|id| *id > before)));
+        if run_id.is_some() {
+            break;
+        }
+    }
+    let run_id = run_id.ok_or_else(|| {
+        Error::new("loader", "GitHub paste capture did not start in time")
+    })?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(Error::new("loader", "GitHub paste capture timed out"));
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let run = gh_json(&client, token, &format!("/actions/runs/{run_id}")).await?;
+        if run["status"] == "completed" {
+            if run["conclusion"] != "success" {
+                return Err(Error::new(
+                    "loader",
+                    "GitHub paste capture run did not succeed",
+                ));
+            }
+            break;
+        }
+    }
+    let artifacts = gh_json(&client, token, &format!("/actions/runs/{run_id}/artifacts")).await?;
+    let artifact_id = artifacts["artifacts"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .find(|x| x["name"] == "paste-payload")
+                .and_then(|x| x["id"].as_i64())
+        })
+        .ok_or_else(|| Error::new("loader", "GitHub paste capture produced no artifact"))?;
+    let resp = client
+        .get(format!(
+            "https://api.github.com/repos/Mainery-foxxie/bacon-deobfuscation/actions/artifacts/{artifact_id}/zip"
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| Error::new("loader", format!("GitHub paste capture download failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(Error::new(
+            "loader",
+            format!(
+                "GitHub paste capture download answered HTTP {}",
+                resp.status().as_u16()
+            ),
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| Error::new("loader", format!("GitHub paste capture download failed: {e}")))?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(Error::new("too_big", "GitHub paste capture artifact is too large"));
+    }
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| Error::new("loader", format!("GitHub paste capture artifact is malformed: {e}")))?;
+    let entry = zip
+        .by_name("stage3.payload.lua")
+        .map_err(|_| Error::new("loader", "GitHub paste capture artifact has no payload"))?;
+    let mut payload = Vec::new();
+    entry
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut payload)
+        .map_err(|e| Error::new("loader", format!("GitHub paste capture payload unreadable: {e}")))?;
+    if payload.len() > 8 * 1024 * 1024 {
+        return Err(Error::new("too_big", "GitHub paste capture payload is too large"));
+    }
+    Ok(payload)
+}
+
 impl Handler {
     pub fn new(cfg: Config, backend: Arc<dyn Backend>, network: Arc<dyn Network>) -> Self {
         Self {
@@ -506,7 +674,8 @@ impl Handler {
     async fn read_source(
         &self,
         q: &Request,
-    ) -> Result<(Vec<u8>, String, Option<BTreeMap<String, String>>)> {
+    ) -> Result<(Vec<u8>, String, Option<BTreeMap<String, String>>, Option<Output>)> {
+        let mut premade_payload: Option<Vec<u8>> = None;
         let (data, stem) = if let Some(file) = &q.file {
             let bytes = self
                 .network
@@ -541,19 +710,40 @@ impl Handler {
             .flatten();
             let data = match paste {
                 Some(fetched) => {
-                    let bytes = fetched.map_err(|e| {
-                        Error::new(
-                            "input",
-                            messages::explain_fetch(&e.code, &e.message, self.cfg.max_mb),
-                        )
-                    })?;
-                    crate::fetch::decode_body(&bytes, "", "text/plain", self.cfg.max_bytes())
-                        .map_err(|e| {
-                            Error::new(
+                    let decoded = fetched.and_then(|bytes| {
+                        crate::fetch::decode_body(&bytes, "", "text/plain", self.cfg.max_bytes())
+                    });
+                    match decoded {
+                        Ok(bytes) if bytes.len() > 2048 || self.cfg.gh_paste_token.is_none() => {
+                            bytes
+                        }
+                        Ok(_) | Err(_)
+                            if self.cfg.gh_paste_token.is_some() && paste_slug(url).is_some() =>
+                        {
+                            let token = self.cfg.gh_paste_token.clone().unwrap();
+                            let slug = paste_slug(url).unwrap();
+                            let payload = github_paste_payload(
+                                &token,
+                                &slug,
+                                self.cfg.timeout.max(Duration::from_secs(180)),
+                            )
+                            .await?;
+                            eprintln!(
+                                "paste github capture slug={} payload_len={}",
+                                slug,
+                                payload.len()
+                            );
+                            premade_payload = Some(payload);
+                            Vec::new()
+                        }
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            return Err(Error::new(
                                 "input",
                                 messages::explain_fetch(&e.code, &e.message, self.cfg.max_mb),
-                            )
-                        })?
+                            ));
+                        }
+                    }
                 }
                 None => {
                     self.network
@@ -612,7 +802,17 @@ impl Handler {
         } else {
             None
         };
-        Ok((data, stem, names))
+        let premade = premade_payload.map(|payload| {
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            let lines = text.bytes().filter(|b| *b == b'\n').count();
+            Output {
+                text: Some(text),
+                info: serde_json::json!({"warnings":[],"delivery":"github actions paste capture","lines":lines,"verification":{"raw_syntax":"not run","delivered_syntax":"not run","raw_bytecode":"not run","raw_applies_to_delivery":false,"fake_trace":"not run"}}),
+                trace: None,
+                raw: None,
+            }
+        });
+        Ok((data, stem, names, premade))
     }
     async fn drive<T>(
         &self,
@@ -687,12 +887,16 @@ impl Handler {
             let _ = r.status("⬇️ Downloading from the URL.").await;
         }
         let result=catch_job(async {
-            let (data,stem,names)=self.drive(self.read_source(&q),r,&mut card,None).await?;
-            if let Some(c)=card.as_mut(){c.begin("detect");}
-            let opts=Options{max_bytes:self.cfg.max_bytes(),names,annotate:q.annotate,trace:q.trace,sandbox_only:q.sandbox,moonveil:q.moonveil,..Options::default()};
-            let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();let progress:Progress=Arc::new(move|event|{let _=tx.send(event.to_owned());});
-            let work=tokio::time::timeout(self.cfg.max_wait,self.backend.submit(id.user,data,opts,Some(progress)));
-            let result=self.drive(async{work.await.map_err(|_|Error::new("wait_timeout","The queue took too long and the job was cancelled. Try again later."))?},r,&mut card,Some(&mut rx)).await?;
+            let (data,stem,names,premade)=self.drive(self.read_source(&q),r,&mut card,None).await?;
+            let result=if let Some(output)=premade {
+                output
+            } else {
+                if let Some(c)=card.as_mut(){c.begin("detect");}
+                let opts=Options{max_bytes:self.cfg.max_bytes(),names,annotate:q.annotate,trace:q.trace,sandbox_only:q.sandbox,moonveil:q.moonveil,..Options::default()};
+                let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();let progress:Progress=Arc::new(move|event|{let _=tx.send(event.to_owned());});
+                let work=tokio::time::timeout(self.cfg.max_wait,self.backend.submit(id.user,data,opts,Some(progress)));
+                self.drive(async{work.await.map_err(|_|Error::new("wait_timeout","The queue took too long and the job was cancelled. Try again later."))?},r,&mut card,Some(&mut rx)).await?
+            };
             if let Some(c)=card.as_mut(){c.begin("deliver");}
             package(&stem,&result,started.elapsed().as_secs_f64(),id.upload_limit)
         }).await;
@@ -1832,6 +2036,24 @@ mod boundary_tests {
         assert_eq!(
             guild_upload_limit(&ctx, Some(GuildId::new(901))),
             10 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn paste_slug_only_accepts_known_raw_paste_urls() {
+        assert_eq!(
+            paste_slug("https://paste-web.baconbossscript.workers.dev/raw/QneKc6ou5h").as_deref(),
+            Some("QneKc6ou5h")
+        );
+        assert_eq!(
+            paste_slug("https://paste-web.baconbossscripts.workers.dev/raw/Ab-1_2?x=1").as_deref(),
+            Some("Ab-1_2")
+        );
+        assert_eq!(paste_slug("https://paste-web.baconbossscript.workers.dev/QneKc6ou5h"), None);
+        assert_eq!(paste_slug("https://evil.example/raw/QneKc6ou5h"), None);
+        assert_eq!(
+            paste_slug("https://paste-web.baconbossscript.workers.dev/raw/../etc"),
+            None
         );
     }
 }
