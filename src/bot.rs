@@ -432,6 +432,7 @@ async fn github_paste_payload(token: &str, slug: &str, timeout: Duration) -> Res
     use std::io::Read as _;
     let client = reqwest::Client::builder()
         .use_native_tls()
+        .user_agent("bgdeobf-paste-capture")
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| Error::new("loader", format!("GitHub paste capture client failed: {e}")))?;
