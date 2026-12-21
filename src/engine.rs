@@ -289,7 +289,7 @@ pub fn detect(data: &[u8], max_bytes: usize) -> Result<Value> {
     if let Some(found) = moonveil::detect(&text) {
         return Ok(answer("moonveil", 1.0,
             format!("MoonVeil {} (behaviour trace only)", found["version"].as_str().unwrap_or("?")), None,
-            "MoonVeil cannot be turned back into source; a behaviour reconstruction is written instead".into(), true));
+            "MoonVeil scripts are decompiled with the bundled MoonVeil decompiler when available, otherwise a behaviour reconstruction is written instead".into(), true));
     }
     let found = banner(&text);
     let label = found.as_ref().map(|value| {

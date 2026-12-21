@@ -614,7 +614,7 @@ impl Handler {
             ));
         }
         if request.moonveil && request.sandbox {
-            return Err(err(&format!("`{}moonveil` makes the behaviour reconstruction itself. To run a file as it is in the fake Roblox use `{}uwu sandbox`.",self.cfg.prefix,self.cfg.prefix)));
+            return Err(err(&format!("`{}moonveil` runs the MoonVeil decompiler itself. To run a file as it is in the fake Roblox use `{}uwu sandbox`.",self.cfg.prefix,self.cfg.prefix)));
         }
         if request.moonveil && (request.annotate || request.names_file.is_some()) {
             return Err(err("A MoonVeil script has no variable names to recover, so `annotate` and `names` do not apply."));
@@ -950,7 +950,7 @@ impl Handler {
     pub fn chat_help(&self, moonveil: bool) -> String {
         let p = &self.cfg.prefix;
         if moonveil {
-            format!("Usage: `{p}moonveil` + a .lua attachment, or `{p}moonveil <raw url>`, or reply to a message that has a file/URL with `{p}moonveil`. MoonVeil cannot be turned back into source, so you get a `_reconstructed.lua`: a labelled record of what the script did when it was run in a fake Roblox (its calls, strings and their order). Add `trace` to also get the fake Roblox report (hosts, remotes, captured texts). Use `{p}uwu` for Bacon Guard / FORGE scripts.")
+            format!("Usage: `{p}moonveil` + a .lua attachment, or `{p}moonveil <raw url>`, or reply to a message that has a file/URL with `{p}moonveil`. MoonVeil scripts are decompiled to source when the bundled MoonVeil decompiler is available; otherwise you get a `_reconstructed.lua`: a labelled record of what the script did when it was run in a fake Roblox (its calls, strings and their order). Add `trace` to also get the fake Roblox report (hosts, remotes, captured texts). Use `{p}uwu` for Bacon Guard / FORGE scripts.")
         } else {
             format!("Usage: `{p}uwu` + a .lua attachment, or `{p}uwu <raw url>`. You can also reply to a message that has a file/URL with `{p}uwu`. Add `trace` to also run the result in a fake Roblox, or `sandbox` to run the file as it is without deobfuscating. For a MoonVeil script use `{p}moonveil` instead. Example: `{p}uwu https://raw.githubusercontent.com/user/repo/main/script.lua")
         }
@@ -962,7 +962,7 @@ impl Handler {
         } else {
             " (disabled on this bot)"
         };
-        format!("**Bacon Guard / FORGE deobfuscator**\n• `/deobf file:<attachment>` or `/deobf url:<raw url>`\n• `{p}uwu` + attachment, `{p}uwu <raw url>`, or reply to a message that has a file/URL with `{p}uwu`{off}\n• Right-click a message with an attachment → Apps → **Deobfuscate file**\n• Formats: .lua / .luau / .txt, max {} MB. GitHub `blob`, Pastebin and Gist links are converted to raw automatically\n• Takes about 5-60 seconds; the result is re-checked (syntax + bytecode)\n• Builds that are not recognized are rejected with a clear reason, never guessed\n• MoonVeil scripts cannot be turned back into source: you get a `_reconstructed.lua` that lists what the script does, clearly labelled. `{p}moonveil` + attachment (or raw URL/reply) asks for that even without a MoonVeil banner; add `trace` for the fake Roblox report\n• `annotate` writes a key next to every variable; send a JSON file `{{\"12:34\": \"name\"}}` via `names`\n• `trace` also runs the result in a fake Roblox (no network, no files) and attaches requests, remotes, windows, loadstring payloads and kicks. `sandbox` runs the file as given. Chat: `{p}uwu trace` / `{p}uwu sandbox`\n• Slash results are visible only to you by default (`private`). `{p}uwu` replies in the channel\n-# Use only on scripts you own or are allowed to analyze.",self.cfg.max_mb)
+        format!("**Bacon Guard / FORGE deobfuscator**\n• `/deobf file:<attachment>` or `/deobf url:<raw url>`\n• `{p}uwu` + attachment, `{p}uwu <raw url>`, or reply to a message that has a file/URL with `{p}uwu`{off}\n• Right-click a message with an attachment → Apps → **Deobfuscate file**\n• Formats: .lua / .luau / .txt, max {} MB. GitHub `blob`, Pastebin and Gist links are converted to raw automatically\n• Takes about 5-60 seconds; the result is re-checked (syntax + bytecode)\n• Builds that are not recognized are rejected with a clear reason, never guessed\n• MoonVeil scripts are decompiled to source when the bundled MoonVeil decompiler is available; otherwise you get a `_reconstructed.lua` that lists what the script does, clearly labelled. `{p}moonveil` + attachment (or raw URL/reply) asks for that even without a MoonVeil banner; add `trace` for the fake Roblox report\n• `annotate` writes a key next to every variable; send a JSON file `{{\"12:34\": \"name\"}}` via `names`\n• `trace` also runs the result in a fake Roblox (no network, no files) and attaches requests, remotes, windows, loadstring payloads and kicks. `sandbox` runs the file as given. Chat: `{p}uwu trace` / `{p}uwu sandbox`\n• Slash results are visible only to you by default (`private`). `{p}uwu` replies in the channel\n-# Use only on scripts you own or are allowed to analyze.",self.cfg.max_mb)
     }
 }
 fn stage_label(stage: &str) -> &str {

@@ -303,13 +303,18 @@ pub fn verdict_markdown(info: &Value, markdown: bool) -> Vec<String> {
         let mv = &info["moonveil"];
         let version = s(mv, "version", "");
         out.push(if yes(mv,"assumed"){"No MoonVeil banner found; the script was handled as a MoonVeil one because that was asked for".into()}else{format!("Detected: MoonVeil{} (private VM protector)",if !version.is_empty() && version!="?" {format!(" {version}")}else{String::new()})});
-        out.push("This is a behaviour reconstruction, NOT the original source: MoonVeil can't be reversed to source. The script was run in a sandbox with fake Roblox objects and what it did was written down".into());
-        out.push(format!(
-            "{} calls seen in {} threads/callbacks, {} output lines",
-            n(info, "calls"),
-            n(info, "threads"),
-            n(info, "lines")
-        ));
+        if yes(info, "moonveil_decompiled") {
+            out.push("Decompiled to recovered source with the bundled MoonVeil 1.4.5 decompiler".into());
+            out.push(format!("{} output lines", n(info, "lines")));
+        } else {
+            out.push("This is a behaviour reconstruction, NOT the original source: MoonVeil can't be reversed to source. The script was run in a sandbox with fake Roblox objects and what it did was written down".into());
+            out.push(format!(
+                "{} calls seen in {} threads/callbacks, {} output lines",
+                n(info, "calls"),
+                n(info, "threads"),
+                n(info, "lines")
+            ));
+        }
         let downloads = list(info, "downloads");
         if !downloads.is_empty() {
             out.push(format!(

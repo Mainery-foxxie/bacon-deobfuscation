@@ -7,6 +7,8 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -1135,7 +1137,125 @@ fn header(mv: &Value, summ: &Value, calls: usize, threads: usize) -> String {
     out.join("\n")
 }
 
+fn external_tool() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("BGDEOBF_MOONVEIL_BIN") {
+        if !path.trim().is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["MoonVeil", "MoonVeil.exe", "moonveil", "moonveil.exe"] {
+                candidates.push(dir.join("moonveil").join(name));
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for name in ["MoonVeil", "MoonVeil.exe", "moonveil", "moonveil.exe"] {
+        candidates.push(
+            manifest
+                .join("third_party/moonveil/publish")
+                .join(name),
+        );
+        candidates.push(
+            manifest
+                .join("third_party/moonveil/bin/Release/net10.0")
+                .join(name),
+        );
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["MoonVeil", "MoonVeil.exe", "moonveil", "moonveil.exe"] {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Run the bundled MoonVeil 1.4.5 decompiler (vendored in
+/// `third_party/moonveil/`). Returns `None` when the tool is missing or
+/// fails, so callers keep the behaviour-reconstruction fallback.
+fn deobfuscate_external(
+    data: &[u8],
+    detected: &Value,
+    opts: &Options,
+    tool: &PathBuf,
+) -> Option<Output> {
+    let work = tempfile::Builder::new()
+        .prefix("bgdeobf_moonveil_")
+        .tempdir()
+        .ok()?;
+    let input = work.path().join("in.lua");
+    let output = work.path().join("out.lua");
+    std::fs::write(&input, data).ok()?;
+    let mut command = Command::new(tool);
+    command
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .current_dir(work.path())
+        .stdin(Stdio::null());
+    if let Ok(luau) = crate::astutil::find_bin("luau") {
+        if let Some(dir) = luau.parent() {
+            let existing = std::env::var_os("PATH").unwrap_or_default();
+            if let Ok(combined) = std::env::join_paths(
+                std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&existing)),
+            ) {
+                command.env("PATH", combined);
+            }
+        }
+    }
+    let captured = crate::process::capture(
+        command,
+        &crate::process::Limits {
+            timeout: Duration::from_secs(opts.sandbox_timeout.clamp(10, 180)),
+            memory_mb: opts.sandbox_mem_mb.min(1024),
+            cpu_seconds: 0,
+            max_output_bytes: 16 * 1024 * 1024,
+            new_group: true,
+        },
+    )
+    .ok()?;
+    if captured.status != "ok" || captured.code != Some(0) {
+        return None;
+    }
+    let bytes = std::fs::read(&output).ok()?;
+    if bytes.iter().all(|b| matches!(b, b'\t'..=b'\r' | b' ')) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut info = json!({"kind":"moonveil","moonveil":detected,"moonveil_decompiled":true,"delivery":"MoonVeil 1.4.5 decompiler","lines":text.bytes().filter(|b| *b == b'\n').count(),"warnings":[]});
+    if opts.verify {
+        match crate::engine::compile_check(&text) {
+            Ok(checked) if checked["ok"] == true => {
+                info["syntax_ok"] = json!(true);
+            }
+            Ok(checked) if checked["ok"] == false => {
+                info["warnings"].as_array_mut().unwrap().push(json!(format!(
+                    "the decompiled output has a syntax problem: {}",
+                    crate::messages::scrub(checked["message"].as_str().unwrap_or(""))
+                )));
+            }
+            _ => {}
+        }
+    }
+    Some(Output {
+        text: Some(text),
+        info,
+        trace: None,
+        raw: None,
+    })
+}
+
 pub fn deobfuscate(data: &[u8], detected: &Value, opts: &Options) -> Result<Output> {
+    if let Some(tool) = external_tool() {
+        if let Some(output) = deobfuscate_external(data, detected, opts, &tool) {
+            return Ok(output);
+        }
+    }
     let start = Instant::now();
     let log = run_script(
         data,
@@ -1251,6 +1371,29 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[test]
+    fn external_tool_output_is_delivered_as_decompiled_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("fake-moonveil.sh");
+        std::fs::write(&tool, "#!/bin/sh\ncp \"$1\" \"$3\"\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = b"-- This script was generated using MoonVeil v1.4.5\nprint('fixture')\n";
+        let out = deobfuscate_external(
+            script,
+            &json!({"version": "1.4.5"}),
+            &Options::default(),
+            &tool,
+        )
+        .expect("external tool output");
+        let text = out.text.expect("decompiled text");
+        assert!(text.contains("print('fixture')"), "{text}");
+        assert_eq!(out.info["moonveil_decompiled"], json!(true));
+        assert!(out.info.get("trace_only").is_none(), "{}", out.info);
     }
 
     #[test]

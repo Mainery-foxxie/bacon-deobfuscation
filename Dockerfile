@@ -7,6 +7,12 @@ RUN apt-get update \
     && unzip /tmp/luau.zip luau luau-ast luau-compile -d /luau \
     && chmod 755 /luau/*
 
+FROM dotnet/sdk:10.0 AS moonveil
+WORKDIR /src/moonveil
+COPY third_party/moonveil ./
+RUN dotnet publish MoonVeil.csproj -c Release -r linux-x64 --self-contained true \
+    -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o /moonveil-out
+
 FROM rust:1.100.1-bookworm AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libssl-dev pkg-config \
@@ -24,8 +30,13 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build /src/target/release/bgdeobf /app/bgdeobf
 COPY --from=luau /luau/ /app/lua_bin/
+COPY --from=moonveil /moonveil-out/ /app/moonveil/
+RUN mkdir -p /app/moonveil/work && chown 10001:10001 /app/moonveil/work
 COPY --chown=10001:10001 test/samples/safe_vm.lua /tmp/bgdeobf-safe.lua
+COPY --chown=10001:10001 test/samples/moonveil_sample.luau /tmp/moonveil-sample.luau
 ENV BGDEOBF_LUAU_DIR=/app/lua_bin \
+    BGDEOBF_MOONVEIL_BIN=/app/moonveil/MoonVeil \
+    PATH=/app/lua_bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     PREFIX=! \
     PREFIX_COMMANDS=true \
     ALLOWED_CHANNELS=1571523290353377382 \
@@ -43,6 +54,9 @@ RUN set -eu; \
     /app/bgdeobf /tmp/bgdeobf-safe.lua -o /tmp/bgdeobf-cleaned.lua; \
     test "$(/app/lua_bin/luau /tmp/bgdeobf-cleaned.lua)" = "$(printf 'safe fixture\t41')"; \
     rm /tmp/bgdeobf-cleaned.lua; \
+    /app/moonveil/MoonVeil /tmp/moonveil-sample.luau -o /tmp/moonveil-out.lua; \
+    test -s /tmp/moonveil-out.lua; \
+    rm /tmp/moonveil-sample.luau /tmp/moonveil-out.lua; \
     printf 'local x = = 1' > /tmp/bgdeobf-invalid.lua; \
     if /app/bgdeobf /tmp/bgdeobf-invalid.lua --no-clean -o /tmp/bgdeobf-invalid-result.lua; then exit 1; else test "$?" -eq 2; fi; \
     test ! -e /tmp/bgdeobf-invalid-result.lua; \

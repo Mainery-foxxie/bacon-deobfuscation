@@ -3,5 +3,7 @@
 /.env
 /.env.*
 !/.env.example
+/third_party/moonveil/bin/
+/third_party/moonveil/obj/
 __pycache__/
 *.py[cod]

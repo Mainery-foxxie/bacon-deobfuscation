@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 #[command(
     name = "bgdeobf",
     version,
-    about = "Deobfuscate Bacon Guard / FORGE Luau scripts (MoonVeil: behaviour reconstruction only)."
+    about = "Deobfuscate Bacon Guard / FORGE Luau scripts (MoonVeil 1.4.5 decompiled when the bundled tool is present, otherwise behaviour reconstruction)."
 )]
 struct Arguments {
     #[arg(

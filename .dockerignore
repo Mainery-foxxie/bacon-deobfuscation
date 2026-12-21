@@ -12,3 +12,6 @@ test/*
 !test/samples
 test/samples/*
 !test/samples/safe_vm.lua
+!test/samples/moonveil_sample.luau
+third_party/moonveil/bin
+third_party/moonveil/obj

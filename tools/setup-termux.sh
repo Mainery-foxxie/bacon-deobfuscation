@@ -17,6 +17,9 @@ for tool in luau luau-ast luau-compile; do
     fi
 done
 
+# Note: the bundled MoonVeil 1.4.5 decompiler (third_party/moonveil) needs the
+# .NET SDK and is not built on Termux; MoonVeil scripts fall back to the
+# behaviour reconstruction there. The Docker image builds it automatically.
 cargo build --locked --release -j 1 --bins
 install -m 755 target/release/bgdeobf "$PREFIX/bin/"
 
