@@ -7,7 +7,11 @@ RUN apt-get update \
     && unzip /tmp/luau.zip luau luau-ast luau-compile -d /luau \
     && chmod 755 /luau/*
 
-FROM dotnet/sdk:10.0 AS moonveil
+FROM rust:1.100.1-bookworm AS moonveil
+RUN curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
+    && bash /tmp/dotnet-install.sh --channel 10.0 --install-dir /usr/share/dotnet \
+    && rm /tmp/dotnet-install.sh
+ENV PATH=/usr/share/dotnet:$PATH DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 WORKDIR /src/moonveil
 COPY third_party/moonveil ./
 RUN dotnet publish MoonVeil.csproj -c Release -r linux-x64 --self-contained true \
