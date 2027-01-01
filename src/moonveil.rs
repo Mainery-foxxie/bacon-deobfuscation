@@ -1175,6 +1175,19 @@ fn external_tool() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn with_luau_path(command: &mut Command) {
+    if let Ok(luau) = crate::astutil::find_bin("luau") {
+        if let Some(dir) = luau.parent() {
+            let existing = std::env::var_os("PATH").unwrap_or_default();
+            if let Ok(combined) = std::env::join_paths(
+                std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&existing)),
+            ) {
+                command.env("PATH", combined);
+            }
+        }
+    }
+}
+
 /// Run the bundled MoonVeil 1.4.5 decompiler (vendored in
 /// `third_party/moonveil/`). Returns `None` when the tool is missing or
 /// fails, so callers keep the behaviour-reconstruction fallback.
@@ -1198,16 +1211,7 @@ fn deobfuscate_external(
         .arg(&output)
         .current_dir(work.path())
         .stdin(Stdio::null());
-    if let Ok(luau) = crate::astutil::find_bin("luau") {
-        if let Some(dir) = luau.parent() {
-            let existing = std::env::var_os("PATH").unwrap_or_default();
-            if let Ok(combined) = std::env::join_paths(
-                std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&existing)),
-            ) {
-                command.env("PATH", combined);
-            }
-        }
-    }
+    with_luau_path(&mut command);
     let captured = crate::process::capture(
         command,
         &crate::process::Limits {
@@ -1243,6 +1247,157 @@ fn deobfuscate_external(
         }
     }
     Some(Output {
+        text: Some(text),
+        info,
+        trace: None,
+        raw: None,
+    })
+}
+
+fn external_tool_2x() -> Option<PathBuf> {
+    const NAMES: [&str; 6] = [
+        "moonveil",
+        "moonveil.exe",
+        "moonveil2",
+        "moonveil2.exe",
+        "moonveil2x",
+        "moonveil2x.exe",
+    ];
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("BGDEOBF_MOONVEIL_2X_BIN") {
+        if !path.trim().is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in NAMES {
+                candidates.push(dir.join("moonveil2x").join(name));
+                candidates.push(dir.join("moonveil2").join(name));
+            }
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for name in NAMES {
+        candidates.push(manifest.join("third_party/moonveil2x").join(name));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["moonveil2", "moonveil2.exe", "moonveil2x", "moonveil2x.exe"] {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Run Prostone's MoonVeil 2.x decompiler for the explicit `!uwu moonveil`
+/// command. Unlike the 1.4.5 path there is no fallback: a missing tool or a
+/// failed run is reported as an error.
+pub fn deobfuscate_2x(data: &[u8], opts: &Options) -> Result<Output> {
+    let tool = external_tool_2x().ok_or_else(|| {
+        Error::new(
+            "setup",
+            "MoonVeil 2.x decompiler is not installed (set BGDEOBF_MOONVEIL_2X_BIN or place it in moonveil2x/ beside bgdeobf)",
+        )
+    })?;
+    deobfuscate_2x_with_tool(data, opts, &tool)
+}
+
+fn deobfuscate_2x_with_tool(data: &[u8], opts: &Options, tool: &PathBuf) -> Result<Output> {
+    let work = tempfile::Builder::new()
+        .prefix("bgdeobf_moonveil2_")
+        .tempdir()?;
+    let input = work.path().join("in.lua");
+    let output = work.path().join("out.lua");
+    std::fs::write(&input, data)?;
+    let mut command = Command::new(tool);
+    command
+        .arg("deobf")
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .current_dir(work.path())
+        .stdin(Stdio::null());
+    with_luau_path(&mut command);
+    let captured = crate::process::capture(
+        command,
+        &crate::process::Limits {
+            timeout: Duration::from_secs(opts.sandbox_timeout.clamp(10, 1200)),
+            memory_mb: opts.sandbox_mem_mb.min(1024),
+            cpu_seconds: 0,
+            max_output_bytes: 16 * 1024 * 1024,
+            new_group: true,
+        },
+    )?;
+    if captured.status == "timeout" {
+        return Err(Error::new(
+            "timeout",
+            "MoonVeil 2.x decompiler timed out",
+        ));
+    }
+    if captured.status != "ok" || captured.code != Some(0) {
+        let detail = String::from_utf8_lossy(if captured.err.is_empty() {
+            &captured.out
+        } else {
+            &captured.err
+        })
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect::<String>();
+        return Err(Error::new(
+            "unsupported",
+            format!(
+                "MoonVeil 2.x decompiler could not process this script{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", crate::messages::scrub(&detail))
+                }
+            ),
+        ));
+    }
+    let bytes = std::fs::read(&output).map_err(|_| {
+        Error::new(
+            "unsupported",
+            "MoonVeil 2.x decompiler produced no output for this script",
+        )
+    })?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err(Error::new(
+            "unsupported",
+            "MoonVeil 2.x decompiler output is too large",
+        ));
+    }
+    if bytes.iter().all(|b| matches!(b, b'\t'..=b'\r' | b' ')) {
+        return Err(Error::new(
+            "unsupported",
+            "MoonVeil 2.x decompiler produced no output for this script",
+        ));
+    }
+    let detected = detect(&String::from_utf8_lossy(data))
+        .unwrap_or_else(|| json!({"version": "2.x", "assumed": true}));
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut info = json!({"kind":"moonveil","moonveil":detected,"moonveil_2x_decompiled":true,"delivery":"Prostone MoonVeil 2.x decompiler","lines":text.bytes().filter(|b| *b == b'\n').count(),"warnings":[]});
+    if opts.verify {
+        match crate::engine::compile_check(&text) {
+            Ok(checked) if checked["ok"] == true => {
+                info["syntax_ok"] = json!(true);
+            }
+            Ok(checked) if checked["ok"] == false => {
+                info["warnings"].as_array_mut().unwrap().push(json!(format!(
+                    "the decompiled output has a syntax problem: {}",
+                    crate::messages::scrub(checked["message"].as_str().unwrap_or(""))
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(Output {
         text: Some(text),
         info,
         trace: None,
@@ -1394,6 +1549,36 @@ mod tests {
         assert!(text.contains("print('fixture')"), "{text}");
         assert_eq!(out.info["moonveil_decompiled"], json!(true));
         assert!(out.info.get("trace_only").is_none(), "{}", out.info);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn moonveil_2x_output_is_delivered_as_2x_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("fake-moonveil2.sh");
+        std::fs::write(&tool, "#!/bin/sh\ntest \"$1\" = deobf && cp \"$2\" \"$4\"\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = b"-- This script was generated using MoonVeil v2.1.1\nprint('fixture')\n";
+        let out = deobfuscate_2x_with_tool(script, &Options::default(), &tool)
+            .expect("moonveil 2.x output");
+        let text = out.text.expect("decompiled text");
+        assert!(text.contains("print('fixture')"), "{text}");
+        assert_eq!(out.info["moonveil_2x_decompiled"], json!(true));
+        assert!(out.info["delivery"].as_str().unwrap().contains("2.x"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn moonveil_2x_failure_is_an_error_not_a_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("fake-moonveil2.sh");
+        std::fs::write(&tool, "#!/bin/sh\necho nope >&2\nexit 3\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = deobfuscate_2x_with_tool(b"print('x')\n", &Options::default(), &tool)
+            .unwrap_err();
+        assert_eq!(err.code, "unsupported");
     }
 
     #[test]

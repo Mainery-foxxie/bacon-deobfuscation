@@ -90,7 +90,14 @@ fn configure_worker(command: &mut Command, work: &Path) {
     if std::env::var_os("PATH").is_none() {
         command.env("PATH", "/usr/bin:/bin");
     }
-    for key in ["BGDEOBF_LUAU_DIR", "BGDEOBF_MOONVEIL_BIN", "SYSTEMROOT", "LANG", "LC_ALL"] {
+    for key in [
+        "BGDEOBF_LUAU_DIR",
+        "BGDEOBF_MOONVEIL_BIN",
+        "BGDEOBF_MOONVEIL_2X_BIN",
+        "SYSTEMROOT",
+        "LANG",
+        "LC_ALL",
+    ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }

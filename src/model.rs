@@ -44,6 +44,7 @@ pub struct Options {
     pub sandbox_only: bool,
     pub trace_opts: Option<Value>,
     pub moonveil: bool,
+    pub moonveil_2x: bool,
     pub clean: bool,
 }
 
@@ -61,6 +62,7 @@ impl Default for Options {
             sandbox_only: false,
             trace_opts: None,
             moonveil: false,
+            moonveil_2x: false,
             clean: true,
         }
     }

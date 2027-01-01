@@ -10,7 +10,7 @@ fn engine_options_retain_reference_defaults() {
     assert_eq!(options.sandbox_mem_mb, 1024);
     assert_eq!(options.classify_timeout, 120);
     assert!(options.verify && options.clean);
-    assert!(!options.annotate && !options.trace && !options.sandbox_only && !options.moonveil);
+    assert!(!options.annotate && !options.trace && !options.sandbox_only && !options.moonveil && !options.moonveil_2x);
     assert!(options.names.is_none() && options.trace_opts.is_none());
 }
 

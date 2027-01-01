@@ -258,7 +258,9 @@ fn moonveil_command_parsing_help_and_honest_verdict() {
     );
     assert!(h.info_text().chars().count() < 2000);
     assert!(h.info_text().contains("`!moonveil`"));
+    assert!(h.info_text().contains("`!uwu moonveil`"));
     assert!(h.chat_help(false).contains("`!moonveil`"));
+    assert!(h.chat_help(false).contains("`!uwu moonveil`"));
     let help = h.chat_help(true);
     for needle in ["`!moonveil`", "_reconstructed.lua", "trace", "`!uwu`"] {
         assert!(help.contains(needle));
@@ -282,6 +284,67 @@ fn moonveil_command_parsing_help_and_honest_verdict() {
     let lines = messages::verdict(&info);
     assert!(lines[0].starts_with("No MoonVeil banner found"));
     assert!(!lines.join("\n").contains("Detected: MoonVeil"));
+}
+
+#[test]
+fn uwu_moonveil_word_routes_to_2x_only() {
+    let q = bot::chat_request("moonveil https://x.io/a.lua", &[], None, false);
+    assert!(q.moonveil_2x && !q.moonveil && !q.trace && !q.sandbox);
+    assert_eq!(q.url.as_deref(), Some("https://x.io/a.lua"));
+    let q = bot::chat_request(
+        "TRACE MoonVeil",
+        &[],
+        Some((&[].as_slice(), "https://x.io/b.lua")),
+        false,
+    );
+    assert!(q.moonveil_2x && q.trace && !q.moonveil);
+    assert_eq!(q.url.as_deref(), Some("https://x.io/b.lua"));
+    let q = bot::chat_request("moonveil https://x.io/c.lua", &[], None, true);
+    assert!(!q.moonveil_2x && q.moonveil);
+    let q = bot::chat_request("https://x.io/d.lua", &[], None, false);
+    assert!(!q.moonveil_2x && !q.moonveil);
+    let h = make(
+        config(),
+        Arc::new(FakeBackend::default()),
+        Arc::new(FakeNetwork::default()),
+    );
+    let mut q = bot::Request {
+        url: Some("https://x.io/a.lua".into()),
+        moonveil_2x: true,
+        sandbox: true,
+        ..Default::default()
+    };
+    assert!(h.validate(&mut q).unwrap_err().message.contains("!uwu sandbox"));
+    let mut q = bot::Request {
+        url: Some("https://x.io/a.lua".into()),
+        moonveil_2x: true,
+        annotate: true,
+        ..Default::default()
+    };
+    assert!(h
+        .validate(&mut q)
+        .unwrap_err()
+        .message
+        .contains("`annotate` and `names` do not apply"));
+}
+
+#[tokio::test]
+async fn uwu_moonveil_gets_at_least_1200s_timeout() {
+    for (job_timeout, expected) in [(None, 1200), (Some("300"), 1200), (Some("1200"), 1200)] {
+        let mut env = BTreeMap::from([("COOLDOWN".into(), "0".into())]);
+        if let Some(value) = job_timeout {
+            env.insert("JOB_TIMEOUT".into(), value.into());
+        }
+        let cfg = bot::Config::from_env(&env).unwrap();
+        let backend = Arc::new(FakeBackend::default());
+        let h = make(cfg, backend.clone(), Arc::new(FakeNetwork::default()));
+        let q = bot::chat_request("moonveil https://x.io/a.lua", &[], None, false);
+        let mut r = Recorder::default();
+        h.run(&mut r, q).await.unwrap();
+        let seen = backend.seen.lock().unwrap();
+        assert!(seen[0].1.moonveil_2x);
+        assert_eq!(seen[0].1.sandbox_timeout, expected, "JOB_TIMEOUT={job_timeout:?}");
+    }
 }
 
 #[tokio::test]

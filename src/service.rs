@@ -63,6 +63,15 @@ impl Drop for Cancel {
     }
 }
 
+/// The outer worker deadline must cover the 2.x decompiler's own timeout.
+fn job_timeout(base: Duration, opts: &Options) -> Duration {
+    if opts.moonveil_2x {
+        base.max(Duration::from_secs(opts.sandbox_timeout))
+    } else {
+        base
+    }
+}
+
 impl Service {
     pub fn new(workers: usize, max_queue: usize, cooldown: Duration, timeout: Duration) -> Self {
         let workers = workers.max(1);
@@ -188,10 +197,11 @@ impl Service {
         if opts.sandbox_only {
             opts.trace = false;
             opts.moonveil = false;
+            opts.moonveil_2x = false;
         }
         let stop = reservation.stop.clone();
         let _cancel = Cancel(stop.clone());
-        let timeout = self.timeout;
+        let timeout = job_timeout(self.timeout, &opts);
         tokio::task::spawn_blocking(move || {
             let _reservation = reservation;
             let note = |stage: &str| {
@@ -230,5 +240,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         drop(service.reserve(1).unwrap());
         assert_eq!(service.stats()["rejected"], 3);
+    }
+    #[test]
+    fn job_timeout_covers_moonveil_2x_only() {
+        let base = Duration::from_secs(240);
+        assert_eq!(job_timeout(base, &Options::default()), base);
+        let mut opts = Options::default();
+        opts.moonveil_2x = true;
+        opts.sandbox_timeout = 1200;
+        assert_eq!(job_timeout(base, &opts), Duration::from_secs(1200));
+        opts.sandbox_timeout = 300;
+        assert_eq!(job_timeout(base, &opts), Duration::from_secs(300));
     }
 }

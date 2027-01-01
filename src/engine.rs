@@ -702,6 +702,27 @@ fn run_at(data: &[u8], options: &Options, progress: Progress<'_>, depth: u32) ->
     if options.sandbox_only {
         return sandbox(data, options, progress);
     }
+    if options.moonveil_2x {
+        stage(progress, "decompile");
+        let mut output = moonveil::deobfuscate_2x(data, options)?;
+        if options.trace {
+            stage(progress, "sandbox");
+            match tracer::run(data, &trace_options(options, "the script as given")) {
+                Ok(trace) => {
+                    output.info["trace"] = trace["summary"].clone();
+                    output.trace = Some(trace);
+                }
+                Err(error) => warning(
+                    &mut output.info,
+                    format!(
+                        "the fake Roblox report could not be made: {}",
+                        messages::scrub(&error.message)
+                    ),
+                ),
+            }
+        }
+        return Ok(output);
+    }
     let start = Instant::now();
     if crate::stream_loader::matches(data) {
         let step = stage(progress, "stream");

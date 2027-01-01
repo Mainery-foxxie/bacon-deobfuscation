@@ -17,6 +17,17 @@ COPY third_party/moonveil ./
 RUN dotnet publish MoonVeil.csproj -c Release -r linux-x64 --self-contained true \
     -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o /moonveil-out
 
+FROM debian:bookworm-slim AS moonveil2x
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl --fail --location --silent --show-error \
+       https://github.com/prostone4/Moonveil-2.x-Deobfuscator/releases/download/v1.0.0/Moonveil-2.x-Deobfuscator-v1.0.0-linux64.tar.gz -o /tmp/moonveil2x.tar.gz \
+    && echo '54fdb5f666ad2c530cc3a37663cbd511d1163f92f4e6671d3004937cb5661fe8  /tmp/moonveil2x.tar.gz' | sha256sum -c - \
+    && mkdir -p /moonveil2x-out \
+    && tar -xzf /tmp/moonveil2x.tar.gz -C /moonveil2x-out \
+    && chmod 755 /moonveil2x-out/moonveil
+
 FROM rust:1.100.1-bookworm AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libssl-dev pkg-config \
@@ -35,11 +46,13 @@ WORKDIR /app
 COPY --from=build /src/target/release/bgdeobf /app/bgdeobf
 COPY --from=luau /luau/ /app/lua_bin/
 COPY --from=moonveil /moonveil-out/ /app/moonveil/
+COPY --from=moonveil2x /moonveil2x-out/ /app/moonveil2x/
 RUN mkdir -p /app/moonveil/work && chown 10001:10001 /app/moonveil/work
 COPY --chown=10001:10001 test/samples/safe_vm.lua /tmp/bgdeobf-safe.lua
 COPY --chown=10001:10001 test/samples/moonveil_sample.luau /tmp/moonveil-sample.luau
 ENV BGDEOBF_LUAU_DIR=/app/lua_bin \
     BGDEOBF_MOONVEIL_BIN=/app/moonveil/MoonVeil \
+    BGDEOBF_MOONVEIL_2X_BIN=/app/moonveil2x/moonveil \
     PATH=/app/lua_bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     PREFIX=! \
     PREFIX_COMMANDS=true \
@@ -60,6 +73,7 @@ RUN set -eu; \
     rm /tmp/bgdeobf-cleaned.lua; \
     /app/moonveil/MoonVeil /tmp/moonveil-sample.luau -o /tmp/moonveil-out.lua; \
     test -s /tmp/moonveil-out.lua; \
+    test -x /app/moonveil2x/moonveil; \
     rm /tmp/moonveil-sample.luau /tmp/moonveil-out.lua; \
     printf 'local x = = 1' > /tmp/bgdeobf-invalid.lua; \
     if /app/bgdeobf /tmp/bgdeobf-invalid.lua --no-clean -o /tmp/bgdeobf-invalid-result.lua; then exit 1; else test "$?" -eq 2; fi; \
