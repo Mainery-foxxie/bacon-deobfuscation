@@ -177,7 +177,9 @@ pub(crate) fn run_with_capture(
             command,
             &Limits {
                 timeout: hard_timeout,
-                memory_mb: 3072,
+                // Headroom for the MoonVeil 2.x child's VA (stack + mimalloc
+                // reservations); other children request their own lower caps.
+                memory_mb: 8192,
                 cpu_seconds: 0,
                 max_output_bytes: MAX_WORKER_OUTPUT,
                 new_group: true,

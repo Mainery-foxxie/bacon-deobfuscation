@@ -1324,9 +1324,9 @@ fn deobfuscate_2x_with_tool(data: &[u8], opts: &Options, tool: &PathBuf) -> Resu
         command,
         &crate::process::Limits {
             timeout: Duration::from_secs(opts.sandbox_timeout.clamp(10, 1200)),
-            // Upstream spawns its worker with a 1 GiB thread stack, so the
-            // address-space limit must sit well above 1 GiB or spawning fails.
-            memory_mb: opts.sandbox_mem_mb.max(3072),
+            // Upstream's thread stack plus mimalloc VA reservations need far
+            // more than the default 1 GiB address-space cap or spawning fails.
+            memory_mb: opts.sandbox_mem_mb.max(8192),
             cpu_seconds: 0,
             max_output_bytes: 16 * 1024 * 1024,
             new_group: true,

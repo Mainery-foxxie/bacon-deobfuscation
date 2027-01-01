@@ -17,15 +17,18 @@ COPY third_party/moonveil ./
 RUN dotnet publish MoonVeil.csproj -c Release -r linux-x64 --self-contained true \
     -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o /moonveil-out
 
-FROM debian:bookworm-slim AS moonveil2x
+FROM rust:1.100.1-bookworm AS moonveil2x
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/* \
-    && curl --fail --location --silent --show-error \
-       https://github.com/prostone4/Moonveil-2.x-Deobfuscator/releases/download/v1.0.0/Moonveil-2.x-Deobfuscator-v1.0.0-linux64.tar.gz -o /tmp/moonveil2x.tar.gz \
-    && echo '54fdb5f666ad2c530cc3a37663cbd511d1163f92f4e6671d3004937cb5661fe8  /tmp/moonveil2x.tar.gz' | sha256sum -c - \
+    && git clone https://github.com/prostone4/Moonveil-2.x-Deobfuscator /build \
+    && git -C /build checkout 0ee79dfe6c655177fcffa5271ac9d97589a5e00c \
+    && sed -i 's/1024 \* 1024 \* 1024/256 * 1024 * 1024/' /build/src/main.rs \
+    && grep -q 'stack_size(256 \* 1024 \* 1024)' /build/src/main.rs
+WORKDIR /build
+RUN cargo build --release --locked -j 1 \
     && mkdir -p /moonveil2x-out \
-    && tar -xzf /tmp/moonveil2x.tar.gz -C /moonveil2x-out \
+    && cp target/release/moonveil /moonveil2x-out/moonveil \
     && chmod 755 /moonveil2x-out/moonveil
 
 FROM rust:1.100.1-bookworm AS build
