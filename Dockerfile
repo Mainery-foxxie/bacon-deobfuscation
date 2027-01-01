@@ -38,9 +38,9 @@ COPY src ./src
 RUN cargo build --locked --release -j 1 --bin bgdeobf \
     && strip target/release/bgdeobf
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 libssl3t64 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/target/release/bgdeobf /app/bgdeobf
@@ -73,7 +73,7 @@ RUN set -eu; \
     rm /tmp/bgdeobf-cleaned.lua; \
     /app/moonveil/MoonVeil /tmp/moonveil-sample.luau -o /tmp/moonveil-out.lua; \
     test -s /tmp/moonveil-out.lua; \
-    test -x /app/moonveil2x/moonveil; \
+    /app/moonveil2x/moonveil 2>/dev/null || test $? -eq 2; \
     rm /tmp/moonveil-sample.luau /tmp/moonveil-out.lua; \
     printf 'local x = = 1' > /tmp/bgdeobf-invalid.lua; \
     if /app/bgdeobf /tmp/bgdeobf-invalid.lua --no-clean -o /tmp/bgdeobf-invalid-result.lua; then exit 1; else test "$?" -eq 2; fi; \
