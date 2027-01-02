@@ -1301,7 +1301,7 @@ fn external_tool_2x() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Run Prostone's MoonVeil 2.x decompiler. Unlike the 1.4.5 path there is no
+/// Run the MoonVeil 2.x decompiler. Unlike the 1.4.5 path there is no
 /// reconstruction fallback here: a missing tool or a failed run is an error.
 pub fn deobfuscate_2x(data: &[u8], opts: &Options) -> Result<Output> {
     let tool = external_tool_2x().ok_or_else(|| {
@@ -1395,7 +1395,7 @@ fn deobfuscate_2x_with_tool(data: &[u8], opts: &Options, tool: &PathBuf) -> Resu
     let detected = detect(&String::from_utf8_lossy(data))
         .unwrap_or_else(|| json!({"version": "2.x", "assumed": true}));
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    let mut info = json!({"kind":"moonveil","moonveil":detected,"moonveil_2x_decompiled":true,"delivery":"Prostone MoonVeil 2.x decompiler","lines":text.bytes().filter(|b| *b == b'\n').count(),"warnings":[]});
+    let mut info = json!({"kind":"moonveil","moonveil":detected,"moonveil_2x_decompiled":true,"delivery":"MoonVeil 2.x decompiler","lines":text.bytes().filter(|b| *b == b'\n').count(),"warnings":[]});
     if opts.verify {
         match crate::engine::compile_check(&text) {
             Ok(checked) if checked["ok"] == true => {

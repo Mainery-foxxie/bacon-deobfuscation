@@ -304,7 +304,7 @@ pub fn verdict_markdown(info: &Value, markdown: bool) -> Vec<String> {
         let version = s(mv, "version", "");
         out.push(if yes(mv,"assumed"){"No MoonVeil banner found; the script was handled as a MoonVeil one because that was asked for".into()}else{format!("Detected: MoonVeil{} (private VM protector)",if !version.is_empty() && version!="?" {format!(" {version}")}else{String::new()})});
         if yes(info, "moonveil_2x_decompiled") {
-            out.push("Decompiled to recovered source with Prostone's MoonVeil 2.x decompiler".into());
+            out.push("Decompiled to recovered source with the MoonVeil 2.x decompiler".into());
             out.push(format!("{} output lines", n(info, "lines")));
         } else if yes(info, "moonveil_decompiled") {
             out.push("Decompiled to recovered source with the bundled MoonVeil 1.4.5 decompiler".into());
