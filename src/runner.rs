@@ -177,9 +177,9 @@ pub(crate) fn run_with_capture(
             command,
             &Limits {
                 timeout: hard_timeout,
-                // Headroom for the MoonVeil 2.x child's VA (stack + mimalloc
-                // reservations); other children request their own lower caps.
-                memory_mb: 8192,
+                // The 2.x child needs headroom for its stack and allocator reservations.
+                // Every other job keeps the normal 3072 MiB worker cap.
+                memory_mb: if opts.moonveil_2x { 8192 } else { 3072 },
                 cpu_seconds: 0,
                 max_output_bytes: MAX_WORKER_OUTPUT,
                 new_group: true,
@@ -404,5 +404,35 @@ mod tests {
             [0, 128, 255]
         );
         assert_eq!(read_trace(work.path()).unwrap().unwrap(), trace);
+    }
+    #[test]
+    fn worker_memory_expands_only_for_moonveil_2x() {
+        for (moonveil_2x, expected) in [(false, 3072), (true, 8192)] {
+            let opts = Options {
+                moonveil_2x,
+                ..Default::default()
+            };
+            let mut seen = 0;
+            run_with_capture(
+                b"print('x')",
+                &opts,
+                Duration::from_secs(2),
+                None,
+                None,
+                |_, limits, observe| {
+                    seen = limits.memory_mb;
+                    observe(b"{\"ok\":true,\"info\":{}}\n");
+                    Ok(process::Capture {
+                        out: Vec::new(),
+                        err: Vec::new(),
+                        status: "ok".into(),
+                        code: Some(0),
+                        seconds: 0.0,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, expected);
+        }
     }
 }
