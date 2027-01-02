@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using MoonVeil.Core;
+using MoonVeil.Core.Ast;
 
 namespace MoonVeil.Core.Bytecode;
 
@@ -15,7 +16,36 @@ public static class Dump
     {
         Match m = ChunkRe.Match(src);
         if (!m.Success) return ("", src);
-        return (src[..m.Index], src[m.Index..]);
+        string pre = src[..m.Index];
+        string chunk = src[m.Index..];
+        // A wrapper such as `if game.GameId ~= 123 then ... end` leaves its opener in Pre and its
+        // closing `end` in Chunk. Trim as many trailing closers as Pre leaves open so the chunk
+        // parses on its own (the wrapper is dropped with the unparseable prefix anyway).
+        int open = 0;
+        try
+        {
+            foreach (Token t in LuaLexer.Tokenize(pre))
+            {
+                if (t.Type != TokenType.Kw) continue;
+                if (t.Text is "function" or "if" or "do" or "repeat") open++;
+                else if (t.Text is "end" or "until") open--;
+            }
+            if (open > 0)
+            {
+                List<Token> toks = LuaLexer.Tokenize(chunk);
+                for (int i = toks.Count - 1; i >= 0 && open > 0; i--)
+                {
+                    if (toks[i].Type != TokenType.Kw) continue;
+                    if (toks[i].Text is not ("end" or "until")) continue;
+                    chunk = chunk[..toks[i].Pos];
+                    open--;
+                }
+            }
+        }
+        catch (LuaSyntaxError)
+        {
+        }
+        return (pre, chunk);
     }
 
     public static bool HasEntry(string chunk) => EntryRe.IsMatch(chunk);
@@ -71,7 +101,12 @@ public static class Dump
         return (Count(outText, "@@MVDUMP_END"), err);
     }
 
-    private static string ReadLatin1(string path) => Encoding.Latin1.GetString(File.ReadAllBytes(path)).Replace("\r\n", "\n").Replace('\r', '\n');
+    private static string ReadLatin1(string path)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        int start = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+        return Encoding.Latin1.GetString(bytes, start, bytes.Length - start).Replace("\r\n", "\n").Replace('\r', '\n');
+    }
 
     private static byte[] Bytes(string s) => Encoding.Latin1.GetBytes(s.Replace("\n", Environment.NewLine));
 

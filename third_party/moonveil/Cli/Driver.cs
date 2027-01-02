@@ -291,7 +291,12 @@ internal static class Driver
         w.WriteEndArray();
     }
 
-    public static string Read(string path) => Encoding.Latin1.GetString(File.ReadAllBytes(path));
+    public static string Read(string path)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        int start = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+        return Encoding.Latin1.GetString(bytes, start, bytes.Length - start);
+    }
 
     public static void Write(string path, string text)
     {

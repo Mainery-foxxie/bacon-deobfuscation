@@ -51,16 +51,26 @@ fn regex(pattern: &str) -> Regex {
 }
 pub fn detect(text: &str) -> Option<Value> {
     let head: String = text.chars().take(1500).collect();
-    if let Some(m) =
-        regex(r"--\s*This script was generated using MoonVeil\s+(v?[0-9][0-9A-Za-z.\-]*)")
-            .captures(&head)
+    if let Some(m) = regex(
+        r"(?i)--\s*this script was generated using (?:the\s+)?moonveil(?:\s+obfuscator)?\s+v?([0-9][0-9a-z.\-]*)",
+    )
+    .captures(&head)
     {
-        Some(json!({"version":m[1].trim_start_matches('v')}))
+        Some(json!({"version":m[1].to_owned()}))
     } else if regex(r"(?i)moonveil\.cc").is_match(&head) {
         Some(json!({"version":"?"}))
     } else {
         None
     }
+}
+
+pub fn major(detected: &Value) -> Option<u32> {
+    detected["version"]
+        .as_str()?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn run_script(source: &[u8], timeout: Duration, mem_mb: u64) -> Result<String> {
@@ -1291,9 +1301,8 @@ fn external_tool_2x() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Run Prostone's MoonVeil 2.x decompiler for the explicit `!uwu moonveil`
-/// command. Unlike the 1.4.5 path there is no fallback: a missing tool or a
-/// failed run is reported as an error.
+/// Run Prostone's MoonVeil 2.x decompiler. Unlike the 1.4.5 path there is no
+/// reconstruction fallback here: a missing tool or a failed run is an error.
 pub fn deobfuscate_2x(data: &[u8], opts: &Options) -> Result<Output> {
     let tool = external_tool_2x().ok_or_else(|| {
         Error::new(
@@ -1409,12 +1418,21 @@ fn deobfuscate_2x_with_tool(data: &[u8], opts: &Options, tool: &PathBuf) -> Resu
     })
 }
 
+/// Try only the bundled 1.4.5 decompiler, without the reconstruction fallback.
+pub fn deobfuscate_legacy_tool(data: &[u8], detected: &Value, opts: &Options) -> Option<Output> {
+    let tool = external_tool()?;
+    deobfuscate_external(data, detected, opts, &tool)
+}
+
 pub fn deobfuscate(data: &[u8], detected: &Value, opts: &Options) -> Result<Output> {
-    if let Some(tool) = external_tool() {
-        if let Some(output) = deobfuscate_external(data, detected, opts, &tool) {
-            return Ok(output);
-        }
+    if let Some(output) = deobfuscate_legacy_tool(data, detected, opts) {
+        return Ok(output);
     }
+    reconstruct(data, detected, opts)
+}
+
+/// Trace the script in the sandbox and render the observed behaviour.
+pub fn reconstruct(data: &[u8], detected: &Value, opts: &Options) -> Result<Output> {
     let start = Instant::now();
     let log = run_script(
         data,
@@ -1583,6 +1601,84 @@ mod tests {
         let err = deobfuscate_2x_with_tool(b"print('x')\n", &Options::default(), &tool)
             .unwrap_err();
         assert_eq!(err.code, "unsupported");
+    }
+
+    #[test]
+    fn explicit_moonveil_falls_back_to_1_4_5_only_for_bannerless_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (legacy, failing_legacy, modern) = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let legacy = dir.path().join("fake-moonveil.sh");
+                std::fs::write(&legacy, "#!/bin/sh\ncp \"$1\" \"$3\"\n").unwrap();
+                std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let failing_legacy = dir.path().join("fake-moonveil-fail.sh");
+                std::fs::write(&failing_legacy, "#!/bin/sh\necho nope >&2\nexit 3\n").unwrap();
+                std::fs::set_permissions(
+                    &failing_legacy,
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+                let modern = dir.path().join("fake-moonveil2.sh");
+                std::fs::write(&modern, "#!/bin/sh\necho nope >&2\nexit 3\n").unwrap();
+                std::fs::set_permissions(&modern, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                (legacy, failing_legacy, modern)
+            }
+            #[cfg(windows)]
+            {
+                let legacy = dir.path().join("fake-moonveil.cmd");
+                std::fs::write(&legacy, "@copy /Y \"%~1\" \"%~3\" >NUL\r\n").unwrap();
+                let failing_legacy = dir.path().join("fake-moonveil-fail.cmd");
+                std::fs::write(&failing_legacy, "@echo nope 1>&2\r\n@exit /b 3\r\n").unwrap();
+                let modern = dir.path().join("fake-moonveil2.cmd");
+                std::fs::write(&modern, "@echo nope 1>&2\r\n@exit /b 3\r\n").unwrap();
+                (legacy, failing_legacy, modern)
+            }
+        };
+        let old_legacy = std::env::var_os("BGDEOBF_MOONVEIL_BIN");
+        let old_modern = std::env::var_os("BGDEOBF_MOONVEIL_2X_BIN");
+        std::env::set_var("BGDEOBF_MOONVEIL_BIN", &legacy);
+        std::env::set_var("BGDEOBF_MOONVEIL_2X_BIN", &modern);
+        let opts = Options {
+            moonveil_2x: true,
+            verify: false,
+            ..Options::default()
+        };
+        let bannerless = crate::engine::run(b"print('bannerless fixture')\n", &opts, None);
+        let explicit_2x = crate::engine::run(
+            b"-- This script was generated using MoonVeil v2.1.1\nprint('2.x fixture')\n",
+            &opts,
+            None,
+        );
+        std::env::set_var("BGDEOBF_MOONVEIL_BIN", &failing_legacy);
+        let traced = crate::engine::run(b"print('bannerless traced')\n", &opts, None);
+        match old_legacy {
+            Some(value) => std::env::set_var("BGDEOBF_MOONVEIL_BIN", value),
+            None => std::env::remove_var("BGDEOBF_MOONVEIL_BIN"),
+        }
+        match old_modern {
+            Some(value) => std::env::set_var("BGDEOBF_MOONVEIL_2X_BIN", value),
+            None => std::env::remove_var("BGDEOBF_MOONVEIL_2X_BIN"),
+        }
+        let bannerless = bannerless.expect("bannerless 1.4.5 should fall back");
+        assert_eq!(bannerless.info["moonveil_decompiled"], json!(true));
+        assert!(bannerless
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("bannerless fixture"));
+        assert!(bannerless.info.get("moonveil_2x_decompiled").is_none());
+        assert_eq!(explicit_2x.unwrap_err().code, "unsupported");
+        let traced = traced.expect("bannerless 1.4.5 should fall back to reconstruction");
+        assert_eq!(traced.info["trace_only"], json!(true));
+        assert!(traced
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("bannerless traced"));
     }
 
     #[test]

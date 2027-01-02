@@ -697,31 +697,65 @@ pub fn run(data: &[u8], options: &Options, progress: Progress<'_>) -> Result<Out
     run_at(data, options, progress, 0)
 }
 
+fn moonveil_trace(
+    mut output: Output,
+    data: &[u8],
+    options: &Options,
+    progress: Progress<'_>,
+) -> Output {
+    if options.trace {
+        stage(progress, "sandbox");
+        match tracer::run(data, &trace_options(options, "the script as given")) {
+            Ok(trace) => {
+                output.info["trace"] = trace["summary"].clone();
+                output.trace = Some(trace);
+            }
+            Err(error) => warning(
+                &mut output.info,
+                format!(
+                    "the fake Roblox report could not be made: {}",
+                    messages::scrub(&error.message)
+                ),
+            ),
+        }
+    }
+    output
+}
+
 fn run_at(data: &[u8], options: &Options, progress: Progress<'_>, depth: u32) -> Result<Output> {
     validate(data, options.max_bytes)?;
     if options.sandbox_only {
         return sandbox(data, options, progress);
     }
     if options.moonveil_2x {
+        let source_text = astutil::latin1(&astutil::normalize_source(data));
+        let found = moonveil::detect(&source_text);
+        if found.as_ref().and_then(moonveil::major) == Some(1) {
+            stage(progress, "analyse");
+            let output = moonveil::deobfuscate(data, &found.unwrap(), options)?;
+            return Ok(moonveil_trace(output, data, options, progress));
+        }
         stage(progress, "decompile");
-        let mut output = moonveil::deobfuscate_2x(data, options)?;
-        if options.trace {
-            stage(progress, "sandbox");
-            match tracer::run(data, &trace_options(options, "the script as given")) {
-                Ok(trace) => {
-                    output.info["trace"] = trace["summary"].clone();
-                    output.trace = Some(trace);
+        match moonveil::deobfuscate_2x(data, options) {
+            Ok(output) => return Ok(moonveil_trace(output, data, options, progress)),
+            Err(error) => {
+                if matches!(error.code.as_str(), "unsupported" | "setup")
+                    && found.as_ref().and_then(moonveil::major).is_none()
+                {
+                    let detected =
+                        found.unwrap_or_else(|| json!({"version":"?","assumed":true}));
+                    if let Some(output) =
+                        moonveil::deobfuscate_legacy_tool(data, &detected, options)
+                    {
+                        return Ok(moonveil_trace(output, data, options, progress));
+                    }
+                    if let Ok(output) = moonveil::reconstruct(data, &detected, options) {
+                        return Ok(moonveil_trace(output, data, options, progress));
+                    }
                 }
-                Err(error) => warning(
-                    &mut output.info,
-                    format!(
-                        "the fake Roblox report could not be made: {}",
-                        messages::scrub(&error.message)
-                    ),
-                ),
+                return Err(error);
             }
         }
-        return Ok(output);
     }
     let start = Instant::now();
     if crate::stream_loader::matches(data) {
@@ -806,24 +840,8 @@ fn run_at(data: &[u8], options: &Options, progress: Progress<'_>, depth: u32) ->
     };
     if let Some(found) = found_moonveil {
         stage(progress, "analyse");
-        let mut output = moonveil::deobfuscate(data, &found, options)?;
-        if options.trace {
-            stage(progress, "sandbox");
-            match tracer::run(data, &trace_options(options, "the script as given")) {
-                Ok(trace) => {
-                    output.info["trace"] = trace["summary"].clone();
-                    output.trace = Some(trace);
-                }
-                Err(error) => warning(
-                    &mut output.info,
-                    format!(
-                        "the fake Roblox report could not be made: {}",
-                        messages::scrub(&error.message)
-                    ),
-                ),
-            }
-        }
-        return Ok(output);
+        let output = moonveil::deobfuscate(data, &found, options)?;
+        return Ok(moonveil_trace(output, data, options, progress));
     }
     let mut info = json!({"warnings":[]});
     if let Some(value) = found_banner {

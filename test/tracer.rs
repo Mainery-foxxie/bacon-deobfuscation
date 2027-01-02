@@ -29,6 +29,12 @@ fn moonveil_detection_is_explicit() {
         Some(json!({"version":"2.1.1"}))
     );
     assert_eq!(
+        moonveil::detect(
+            "if game.GameId ~= 5995470825 then\n-- This script was generated using the MoonVeil Obfuscator v1.4.5 [https://moonveil.cc]"
+        ),
+        Some(json!({"version":"1.4.5"}))
+    );
+    assert_eq!(
         moonveil::detect("-- https://moonveil.cc"),
         Some(json!({"version":"?"}))
     );

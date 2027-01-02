@@ -782,6 +782,31 @@ fn trace_payload_substitution_preserves_bytes_and_rejects_path_extensions() {
 }
 
 #[test]
+fn explicit_moonveil_routes_1_4_5_banner_through_legacy_path() {
+    let source = b"-- This script was generated using the MoonVeil Obfuscator v1.4.5 [https://moonveil.cc]\nprint('legacy fixture')\n";
+    let detection = engine::detect(source, 3 * 1024 * 1024).unwrap();
+    assert_eq!(detection["kind"], "moonveil");
+    assert!(detection["label"].as_str().unwrap().contains("1.4.5"));
+    let result = engine::run(
+        source,
+        &Options {
+            moonveil_2x: true,
+            verify: false,
+            ..raw_options()
+        },
+        None,
+    )
+    .expect("a 1.4.5 script should be handled by the legacy MoonVeil path");
+    assert_eq!(result.info["moonveil"], json!({"version":"1.4.5"}));
+    assert!(
+        result.info.get("moonveil_2x_decompiled").is_none(),
+        "{}",
+        result.info
+    );
+    assert!(result.text.is_some());
+}
+
+#[test]
 fn forced_moonveil_is_explicit_preserves_banners_and_survives_the_worker() {
     let source = b"print('fixture') local body=game:HttpGet('https://example.invalid/lib.lua')\n";
     assert_eq!(

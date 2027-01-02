@@ -287,7 +287,7 @@ fn moonveil_command_parsing_help_and_honest_verdict() {
 }
 
 #[test]
-fn uwu_moonveil_word_routes_to_2x_only() {
+fn uwu_moonveil_word_requests_explicit_moonveil_handling() {
     let q = bot::chat_request("moonveil https://x.io/a.lua", &[], None, false);
     assert!(q.moonveil_2x && !q.moonveil && !q.trace && !q.sandbox);
     assert_eq!(q.url.as_deref(), Some("https://x.io/a.lua"));
